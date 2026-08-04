@@ -8,12 +8,27 @@ import UniformTypeIdentifiers
 
 @main
 struct TrackerAppMain: App {
+    @NSApplicationDelegateAdaptor(TrackerAppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup("MAX Tracker") {
             TrackerRootView()
                 .frame(minWidth: 1100, minHeight: 720)
         }
     }
+}
+
+final class TrackerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // SwiftPM executables default to accessory activation and stay behind other apps.
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows {
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
 @MainActor
