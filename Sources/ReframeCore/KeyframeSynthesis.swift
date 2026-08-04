@@ -33,10 +33,42 @@ public enum KeyframeSynthesis {
         return CameraPose(panDeg: pan, tiltDeg: tilt, rollDeg: 0, fovDeg: fovDeg)
     }
 
+    /// Interpolate a pose at `time` from a sorted (or unsorted) keyframe list.
+    public static func pose(at time: Double, in keys: [CameraKeyframe]) -> CameraPose {
+        let sorted = keys.sorted { $0.timeSeconds < $1.timeSeconds }
+        guard let first = sorted.first else { return .default }
+        if time <= first.timeSeconds { return first.pose }
+        guard let last = sorted.last else { return first.pose }
+        if time >= last.timeSeconds { return last.pose }
+
+        var lo = 0
+        var hi = sorted.count - 1
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if sorted[mid].timeSeconds <= time { lo = mid } else { hi = mid }
+        }
+        let a = sorted[lo]
+        let b = sorted[hi]
+        let span = max(b.timeSeconds - a.timeSeconds, 1e-9)
+        let t = Float((time - a.timeSeconds) / span)
+        let pan = a.pose.panDeg + shortestAngleDelta(from: a.pose.panDeg, to: b.pose.panDeg) * t
+        return CameraPose(
+            panDeg: pan,
+            tiltDeg: a.pose.tiltDeg + (b.pose.tiltDeg - a.pose.tiltDeg) * t,
+            rollDeg: a.pose.rollDeg + (b.pose.rollDeg - a.pose.rollDeg) * t,
+            fovDeg: a.pose.fovDeg + (b.pose.fovDeg - a.pose.fovDeg) * t,
+            projection: b.pose.projection
+        )
+    }
+
     /// Dead-zone + critically-damped smoothing toward tracked subject centers.
     public static func synthesize(
         track: [SubjectSample],
         fovDeg: Float = 90,
+        autoZoom: Bool = false,
+        targetBoxFraction: Float = 0.35,
+        minFovDeg: Float = 35,
+        maxFovDeg: Float = 120,
         deadZoneFraction: Float = 0.02,
         smoothTime: Float = 0.35,
         maxKeyframeInterval: Double = 1.0
@@ -47,18 +79,25 @@ public enum KeyframeSynthesis {
         var current = pose(fromEquirectUV: track[0].equirectUV, fovDeg: fovDeg)
         var velocityPan: Float = 0
         var velocityTilt: Float = 0
+        var velocityFov: Float = 0
         var lastTime = track[0].timeSeconds
 
         for sample in track {
             let dt = Float(max(sample.timeSeconds - lastTime, 1.0 / 120.0))
             lastTime = sample.timeSeconds
-            let target = pose(fromEquirectUV: sample.equirectUV, fovDeg: fovDeg)
+            var target = pose(fromEquirectUV: sample.equirectUV, fovDeg: fovDeg)
+            if autoZoom {
+                let box = max(sample.boxSize.x, sample.boxSize.y)
+                let frac = max(box, 1e-4)
+                let zoomed = fovDeg * (frac / max(targetBoxFraction, 1e-4))
+                target.fovDeg = min(maxFovDeg, max(minFovDeg, zoomed))
+            }
 
             let dPan = shortestAngleDelta(from: current.panDeg, to: target.panDeg)
             let dTilt = target.tiltDeg - current.tiltDeg
 
             // Dead-zone in degrees ≈ fraction of FOV
-            let dead = deadZoneFraction * fovDeg
+            let dead = deadZoneFraction * current.fovDeg
             let adjPan = abs(dPan) < dead ? 0 : dPan
             let adjTilt = abs(dTilt) < dead ? 0 : dTilt
 
@@ -76,7 +115,17 @@ public enum KeyframeSynthesis {
                 smoothTime: smoothTime,
                 dt: dt
             )
-            current.fovDeg = fovDeg
+            if autoZoom {
+                criticallyDamp(
+                    current: &current.fovDeg,
+                    velocity: &velocityFov,
+                    targetDelta: target.fovDeg - current.fovDeg,
+                    smoothTime: smoothTime,
+                    dt: dt
+                )
+            } else {
+                current.fovDeg = fovDeg
+            }
             poses.append((sample.timeSeconds, current))
         }
 
