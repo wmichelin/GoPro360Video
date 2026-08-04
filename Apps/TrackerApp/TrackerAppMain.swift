@@ -162,6 +162,9 @@ final class TrackerModel: ObservableObject {
         // Restore full-res scrub texture after low-res playback frames.
         if wasPlaying {
             let t = currentTime
+            if !keyframes.isEmpty {
+                pose = KeyframeSynthesis.pose(at: t, in: keyframes)
+            }
             Task { try? await self.refreshFrame(at: t) }
         }
     }
@@ -205,13 +208,13 @@ final class TrackerModel: ObservableObject {
             mediaTime += step
             if mediaTime >= duration {
                 currentTime = duration
-                if !keyframes.isEmpty {
-                    pose = KeyframeSynthesis.pose(at: duration, in: keyframes)
-                }
                 isPlaying = false
                 playbackTask = nil
                 setGeneratorTolerance(playing: false)
                 imageGenerator?.maximumSize = .zero
+                if !keyframes.isEmpty {
+                    pose = KeyframeSynthesis.pose(at: duration, in: keyframes)
+                }
                 try? await refreshFrame(at: duration)
                 break
             }
@@ -227,10 +230,9 @@ final class TrackerModel: ObservableObject {
                 break
             }
 
+            // Do NOT assign `pose` here — that fires slider onChange → refreshPreview()
+            // on the stale scrub equirect and flickers back to the seed frame.
             currentTime = mediaTime
-            if !keyframes.isEmpty {
-                pose = KeyframeSynthesis.pose(at: mediaTime, in: keyframes)
-            }
             previewImage = image
             framesShown += 1
 
@@ -313,6 +315,10 @@ final class TrackerModel: ObservableObject {
     }
 
     func refreshPreview() throws {
+        // While playing, preview images are produced on `previewQueue` with the
+        // correct frame+pose baked in. Refreshing here would reframe the last
+        // scrubbed equirect (often t=0) with a newer pose and flicker.
+        guard !isPlaying else { return }
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
         if showSourceUnwrap {
             previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
@@ -496,6 +502,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func panBy(dx: CGFloat, dy: CGFloat) {
+        guard !isPlaying else { return }
         pose.panDeg += Float(dx) * pose.fovDeg / 400
         pose.tiltDeg -= Float(dy) * pose.fovDeg / 400
         pose.tiltDeg = min(89, max(-89, pose.tiltDeg))
@@ -793,9 +800,10 @@ struct TrackerRootView: View {
         VStack(alignment: .leading) {
             Text("\(title): \(value.wrappedValue, specifier: "%.1f")")
             Slider(value: value, in: range)
-                .onChange(of: value.wrappedValue) { _, _ in
-                    try? model.refreshPreview()
-                }
+            .onChange(of: value.wrappedValue) { _, _ in
+                guard !model.isPlaying else { return }
+                try? model.refreshPreview()
+            }
         }
     }
 }
