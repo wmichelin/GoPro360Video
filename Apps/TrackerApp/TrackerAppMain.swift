@@ -41,30 +41,21 @@ final class TrackerModel: ObservableObject {
         fovDeg: 55,
         projection: .stereographic
     )
+    /// User-facing timeline (static + tracking).
+    @Published var userKeyframes: [UserKeyframe] = []
+    /// Compiled camera path for preview cache + flat export.
     @Published var keyframes: [CameraKeyframe] = []
-    @Published var segments: [TrackSegment] = []
     @Published var detections: [DetectedSubject] = []
     /// Editable seed box in SwiftUI-normalized preview coords (origin top-left).
     @Published var seedBoxUI: CGRect?
-    /// Samples from the last finished track — used to draw the live green box while scrubbing.
-    @Published var trackOverlaySamples: [SubjectSample] = []
+    @Published var selectedKeyframeID: UUID?
     @Published var mediaURL: URL?
     @Published var duration: Double = 0
     @Published var currentTime: Double = 0
     @Published var previewImage: NSImage?
-    @Published var autoZoom = false
-    @Published var easeSeconds: Double = 0.5
-    @Published var aspectPreset: AspectPreset = .sixteenNine
-    @Published var useCustomFraming = false
-    @Published var customWidth: String = "1920"
-    @Published var customHeight: String = "1080"
-    @Published var longEdge: Int = 1920
-    @Published var useHEVC = true
     @Published var isBusy = false
     @Published var isPlaying = false
     @Published var isBuffering = false
-    /// Optional: inspect the raw 2:1 equirect source. Default is framed camera view.
-    @Published var showSourceUnwrap = false
 
     private var reframeEngine: ReframeEngine?
     private var equirectTexture: MTLTexture?
@@ -84,19 +75,18 @@ final class TrackerModel: ObservableObject {
     /// Pre-rendered playhead frames (index = frame number at `playbackFPS`).
     private var playbackCache: [NSImage] = []
     private var playbackCacheFingerprint: String = ""
+    private let useHEVC = true
 
     var framing: OutputFraming {
-        if useCustomFraming,
-           let w = Int(customWidth), let h = Int(customHeight),
-           let f = try? OutputFraming.custom(width: w, height: h) {
-            return f
-        }
-        return OutputFraming.preset(aspectPreset, longEdge: longEdge)
+        OutputFraming.preset(.sixteenNine, longEdge: 1920)
     }
 
     var previewAspect: CGFloat {
-        if showSourceUnwrap { return 2.0 }
-        return CGFloat(framing.width) / CGFloat(max(framing.height, 1))
+        CGFloat(framing.width) / CGFloat(max(framing.height, 1))
+    }
+
+    var sortedUserKeyframes: [UserKeyframe] {
+        userKeyframes.sorted { $0.timeSeconds < $1.timeSeconds }
     }
 
     func open() {
@@ -112,11 +102,11 @@ final class TrackerModel: ObservableObject {
         invalidatePlaybackCache()
         mediaURL = url
         status = "Loading…"
-        segments = []
+        userKeyframes = []
         keyframes = []
         detections = []
         seedBoxUI = nil
-        trackOverlaySamples = []
+        selectedKeyframeID = nil
         do {
             let engine = try ReframeEngine()
             reframeEngine = engine
@@ -194,16 +184,10 @@ final class TrackerModel: ObservableObject {
         playbackCacheFingerprint = ""
     }
 
-    /// Call when lens / aspect / unwrap changes so the next Play rebuilds its buffer.
-    func invalidatePlaybackCacheForSettings() {
-        invalidatePlaybackCache()
-    }
-
     private func playbackFingerprint() -> String {
         let f = framing
         var parts: [String] = [
             String(duration),
-            showSourceUnwrap ? "1" : "0",
             "\(f.width)x\(f.height)",
             "\(pose.projection.rawValue)",
             String(playbackPreviewLongEdge),
@@ -243,7 +227,6 @@ final class TrackerModel: ObservableObject {
         let frameCount = max(1, Int(ceil(duration * playbackFPS)))
         let keys = keyframes
         let basePose = pose
-        let unwrap = showSourceUnwrap
         let full = framing
         let scale = min(1.0, Double(playbackPreviewLongEdge) / Double(max(full.width, full.height)))
         let outW = max(16, (Int((Double(full.width) * scale).rounded()) / 2) * 2)
@@ -272,17 +255,13 @@ final class TrackerModel: ObservableObject {
                         let cm = CMTime(seconds: t, preferredTimescale: 600)
                         let cg = try generator.copyCGImage(at: cm, actualTime: nil)
                         let equirect = try TextureIO.makeTexture(from: cg, device: reframe.device)
-                        if unwrap {
-                            continuation.resume(returning: SubjectTrackerBridge.nsImage(from: equirect, assumeBGRA: true))
-                        } else {
-                            let out = try reframe.reframe(
-                                equirect: equirect,
-                                outputWidth: outW,
-                                outputHeight: outH,
-                                pose: playPose
-                            )
-                            continuation.resume(returning: SubjectTrackerBridge.nsImage(from: out, assumeBGRA: false))
-                        }
+                        let out = try reframe.reframe(
+                            equirect: equirect,
+                            outputWidth: outW,
+                            outputHeight: outH,
+                            pose: playPose
+                        )
+                        continuation.resume(returning: SubjectTrackerBridge.nsImage(from: out, assumeBGRA: false))
                     } catch {
                         continuation.resume(returning: nil)
                     }
@@ -394,10 +373,6 @@ final class TrackerModel: ObservableObject {
         // scrubbed equirect (often t=0) with a newer pose and flicker.
         guard !isPlaying else { return }
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
-        if showSourceUnwrap {
-            previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
-            return
-        }
         let out = try engine.reframe(
             equirect: equirect,
             outputWidth: framing.width,
@@ -419,7 +394,7 @@ final class TrackerModel: ObservableObject {
             )
             if let first = detections.first {
                 setSeed(from: first)
-                status = "Found \(detections.count) — adjust green box, then Track"
+                status = "Found \(detections.count) — adjust box, then Hold / Center / Static"
             } else {
                 seedBoxUI = nil
                 status = "No subjects found"
@@ -439,19 +414,21 @@ final class TrackerModel: ObservableObject {
             height: 0.24
         )
         seedBoxUI = box
-        status = "Adjust green box, then Track"
+        status = "Hold / Center / Static under the box"
     }
 
     func selectSubject(_ subject: DetectedSubject) {
         setSeed(from: subject)
-        status = "Adjust green box, then Track"
+        status = "Adjust green box, then Hold / Center / Static"
     }
 
     func setSeed(from subject: DetectedSubject) {
         seedBoxUI = visionBoxToUI(subject.normalizedBox)
     }
 
-    func startTrackingFromSeed() {
+    /// Hold or Center from the seed box tooltip — runs Vision tracking.
+    func startTrackingFromSeed(mode: UserKeyframeMode) {
+        guard mode == .hold || mode == .center else { return }
         guard let ui = seedBoxUI else {
             status = "Click the preview or Detect a subject first"
             return
@@ -462,18 +439,54 @@ final class TrackerModel: ObservableObject {
         let uv = SubjectTracker.perspectivePointToEquirectUV(center, pose: pose, aspect: aspect)
         track(
             subject: DetectedSubject(equirectUV: uv, normalizedBox: vision, confidence: 1),
+            mode: mode,
             append: true
         )
     }
 
+    /// Static from the box tooltip — no Vision track; clears the box.
+    func addStaticFromBox() {
+        pause()
+        guard mediaURL != nil else { return }
+        let thumb = makeThumbnail(at: currentTime)
+        let isFirst = userKeyframes.isEmpty
+        let kf = UserKeyframe(
+            timeSeconds: currentTime,
+            mode: .static,
+            pose: pose,
+            transitionInSeconds: isFirst ? 0 : 0.5,
+            thumbnail: thumb
+        )
+        userKeyframes.append(kf)
+        selectedKeyframeID = kf.id
+        seedBoxUI = nil
+        detections = []
+        recompile()
+        status = String(format: "Static keyframe @ %.2fs", kf.timeSeconds)
+    }
+
+    /// Trash under the box: clear box; also delete selected keyframe if any.
+    func deleteBoxOrKeyframe() {
+        pause()
+        if let id = selectedKeyframeID {
+            deleteKeyframe(id: id)
+        }
+        seedBoxUI = nil
+        detections = []
+        if selectedKeyframeID == nil {
+            status = "Cleared box"
+        }
+    }
+
     /// Box to draw while scrubbing/playing after a track (Vision→UI), if subject is in frame.
     func overlayTrackBoxUI(at time: Double) -> CGRect? {
-        guard !trackOverlaySamples.isEmpty else { return nil }
+        let samples = activeTrackSamples(at: time)
+        guard !samples.isEmpty else { return nil }
         // Past the last sample ⇒ subject was lost — hide the box.
-        if let last = trackOverlaySamples.map(\.timeSeconds).max(), time > last + 1.0 / 30.0 {
+        if let last = samples.map(\.timeSeconds).max(), time > last + 1.0 / 30.0 {
             return nil
         }
-        let sorted = trackOverlaySamples.sorted { $0.timeSeconds < $1.timeSeconds }
+        let sorted = samples.sorted { $0.timeSeconds < $1.timeSeconds }
         guard let first = sorted.first, let last = sorted.last else { return nil }
         let sample: SubjectSample
         if time <= first.timeSeconds {
@@ -489,7 +502,8 @@ final class TrackerModel: ObservableObject {
             sample = sorted[lo]
         }
         let aspect = Float(framing.width) / Float(max(framing.height, 1))
-        // Match whatever the preview is showing: live pose while scrubbing, keyframe pose while playing.
+        // Match preview: live pose while scrubbing/dragging; compiled pose while playing
+        // (published pose is not updated mid-play).
         let drawPose: CameraPose
         if isPlaying, !keyframes.isEmpty {
             drawPose = KeyframeSynthesis.pose(at: time, in: keyframes)
@@ -505,6 +519,24 @@ final class TrackerModel: ObservableObject {
         return visionBoxToUI(vision)
     }
 
+    /// Samples for the Hold/Center keyframe that owns `time`.
+    private func activeTrackSamples(at time: Double) -> [SubjectSample] {
+        let sorted = sortedUserKeyframes
+        for (i, kf) in sorted.enumerated()
+        where (kf.mode == .hold || kf.mode == .center) && !kf.trackSamples.isEmpty {
+            let end: Double
+            if i + 1 < sorted.count {
+                end = sorted[i + 1].timeSeconds
+            } else {
+                end = max(duration, kf.trackSamples.map(\.timeSeconds).max() ?? kf.timeSeconds)
+            }
+            if time + 1e-6 >= kf.timeSeconds && time <= end + 1e-6 {
+                return kf.trackSamples
+            }
+        }
+        return []
+    }
+
     private func visionBoxToUI(_ r: CGRect) -> CGRect {
         CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
     }
@@ -513,19 +545,52 @@ final class TrackerModel: ObservableObject {
         CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
     }
 
-    func clearSegments() {
+    func clearKeyframes() {
         pause()
         invalidatePlaybackCache()
-        segments = []
+        userKeyframes = []
         keyframes = []
-        trackOverlaySamples = []
-        status = "Cleared segments"
+        selectedKeyframeID = nil
+        seedBoxUI = nil
+        status = "Cleared keyframes"
     }
 
-    func recomputeMerged() {
-        keyframes = SegmentTimeline.mergedKeyframes(
-            segments: segments,
-            easeSeconds: easeSeconds
+    func deleteKeyframe(id: UUID) {
+        pause()
+        userKeyframes.removeAll { $0.id == id }
+        if selectedKeyframeID == id { selectedKeyframeID = nil }
+        // First keyframe has no incoming transition.
+        if let firstID = sortedUserKeyframes.first?.id,
+           let idx = userKeyframes.firstIndex(where: { $0.id == firstID }) {
+            userKeyframes[idx].transitionInSeconds = 0
+        }
+        recompile()
+        status = "Deleted keyframe"
+    }
+
+    func selectKeyframe(_ kf: UserKeyframe) {
+        pause()
+        selectedKeyframeID = kf.id
+        pose = kf.pose
+        scrub(to: kf.timeSeconds)
+    }
+
+    func setTransitionIn(id: UUID, seconds: Double) {
+        guard let idx = userKeyframes.firstIndex(where: { $0.id == id }) else { return }
+        let sorted = sortedUserKeyframes
+        if sorted.first?.id == id {
+            userKeyframes[idx].transitionInSeconds = 0
+            return
+        }
+        userKeyframes[idx].transitionInSeconds = min(2, max(0, seconds))
+        recompile()
+    }
+
+    func recompile() {
+        keyframes = UserTimeline.compile(
+            keyframes: userKeyframes,
+            duration: duration,
+            sampleRate: playbackFPS
         )
         invalidatePlaybackCache()
         if !keyframes.isEmpty {
@@ -534,14 +599,41 @@ final class TrackerModel: ObservableObject {
         }
     }
 
-    private func track(subject: DetectedSubject, append: Bool) {
+    private func makeThumbnail(at time: Double) -> NSImage? {
+        guard let gen = imageGenerator else { return nil }
+        let cm = CMTime(seconds: time, preferredTimescale: 600)
+        guard let cg = try? gen.copyCGImage(at: cm, actualTime: nil) else { return nil }
+        let full = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        let target = NSSize(width: 96, height: 54)
+        let thumb = NSImage(size: target)
+        thumb.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .medium
+        full.draw(
+            in: NSRect(origin: .zero, size: target),
+            from: NSRect(origin: .zero, size: full.size),
+            operation: .copy,
+            fraction: 1
+        )
+        thumb.unlockFocus()
+        return thumb
+    }
+
+    private func shortestAngleDelta(from: Float, to: Float) -> Float {
+        var d = to - from
+        while d > 180 { d -= 360 }
+        while d < -180 { d += 360 }
+        return d
+    }
+
+    private func track(subject: DetectedSubject, mode: UserKeyframeMode, append: Bool) {
         guard let url = mediaURL else { return }
+        guard mode == .hold || mode == .center else { return }
         pause()
         isBusy = true
         status = "Tracking…"
         let seedTime = currentTime
-        let zoom = autoZoom
         let viewPose = pose
+        let seedBox = subject.normalizedBox
         Task {
             do {
                 let engine = try ReframeEngine()
@@ -557,42 +649,60 @@ final class TrackerModel: ObservableObject {
                         self?.status = String(format: "Tracking… %.0f%%", p * 100)
                     }
                 }
-                var keys = KeyframeSynthesis.synthesize(
-                    track: track,
-                    fovDeg: viewPose.fovDeg,
-                    autoZoom: zoom
-                )
-                // Keep the working lens (fishbowl vs rectilinear) on exported keyframes.
-                for i in keys.indices {
-                    keys[i].pose.projection = viewPose.projection
-                }
-                let endTime = track.last?.timeSeconds ?? seedTime
-                let segment = TrackSegment(
-                    startTime: seedTime,
-                    endTime: endTime,
-                    keyframes: keys
-                )
+                let thumb = await MainActor.run { self.makeThumbnail(at: seedTime) }
                 await MainActor.run {
-                    if append {
-                        self.segments.append(segment)
-                    } else {
-                        self.segments = [segment]
+                    var holdPan: Float = 0
+                    var holdTilt: Float = 0
+                    if mode == .hold, let first = track.first {
+                        let lookCenter = KeyframeSynthesis.pose(
+                            fromEquirectUV: first.equirectUV,
+                            fovDeg: viewPose.fovDeg
+                        )
+                        // Preserve seed view framing: offset from centered look-at.
+                        holdPan = self.shortestAngleDelta(from: lookCenter.panDeg, to: viewPose.panDeg)
+                        holdTilt = viewPose.tiltDeg - lookCenter.tiltDeg
                     }
-                    self.trackOverlaySamples = track
+                    let isFirst = self.userKeyframes.isEmpty
+                    let kf = UserKeyframe(
+                        timeSeconds: seedTime,
+                        mode: mode,
+                        pose: viewPose,
+                        transitionInSeconds: isFirst ? 0 : 0.5,
+                        seedBoxVision: seedBox,
+                        trackSamples: track,
+                        holdPanDeltaDeg: holdPan,
+                        holdTiltDeltaDeg: holdTilt,
+                        thumbnail: thumb
+                    )
+                    if append {
+                        self.userKeyframes.append(kf)
+                    } else {
+                        self.userKeyframes = [kf]
+                    }
+                    self.selectedKeyframeID = kf.id
                     self.seedBoxUI = nil
-                    self.recomputeMerged()
-                    // Snap look-at to the subject at the seed time, then refresh so the
-                    // green box (projected with the same lens) sits on the object.
-                    if let first = keys.first {
-                        self.pose = first.pose
+                    self.recompile()
+                    if let firstSample = track.first {
+                        var look = KeyframeSynthesis.pose(
+                            fromEquirectUV: firstSample.equirectUV,
+                            fovDeg: viewPose.fovDeg
+                        )
+                        look.projection = viewPose.projection
+                        if mode == .hold {
+                            look.panDeg += holdPan
+                            look.tiltDeg = min(89, max(-89, look.tiltDeg + holdTilt))
+                        }
+                        self.pose = look
                         self.currentTime = seedTime
                         Task { try? await self.refreshFrame(at: seedTime) }
                     }
                     self.isBusy = false
+                    let endTime = track.last?.timeSeconds ?? seedTime
                     let lostEarly = endTime < (self.duration - 0.15)
+                    let label = mode == .hold ? "Hold" : "Center"
                     self.status = lostEarly
-                        ? String(format: "Segment %d: tracked to %.1fs (lost subject)", self.segments.count, endTime)
-                        : "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
+                        ? String(format: "%@ keyframe @ %.1fs (lost at %.1fs)", label, seedTime, endTime)
+                        : String(format: "%@ keyframe @ %.1fs — %d samples", label, seedTime, track.count)
                     let gen = self.playbackGeneration
                     Task { _ = await self.ensurePlaybackCache(generation: gen) }
                 }
@@ -757,10 +867,8 @@ struct TrackerRootView: View {
             Button("Open…") { model.open() }
             Button("Detect") { model.detect() }
                 .disabled(model.mediaURL == nil || model.isBusy)
-            Button("Track") { model.startTrackingFromSeed() }
-                .disabled(model.mediaURL == nil || model.isBusy || model.seedBoxUI == nil)
-            Button("Clear Segments") { model.clearSegments() }
-                .disabled(model.segments.isEmpty || model.isBusy)
+            Button("Clear keyframes") { model.clearKeyframes() }
+                .disabled(model.userKeyframes.isEmpty || model.isBusy)
             Button("Export Flat…") { model.exportFlat() }
                 .disabled(model.mediaURL == nil || model.isBusy)
             Menu("More") {
@@ -801,13 +909,22 @@ struct TrackerRootView: View {
                     }
 
                     // Editable seed / active track box.
-                    if model.seedBoxUI != nil {
+                    if let seed = model.seedBoxUI {
                         EditableNeonTrackBox(
                             box: Binding(
                                 get: { model.seedBoxUI ?? .zero },
                                 set: { model.seedBoxUI = $0 }
                             ),
                             imageFrame: layout.imageFrame
+                        )
+                        SeedBoxActionBar(
+                            box: seed,
+                            imageFrame: layout.imageFrame,
+                            isBusy: model.isBusy,
+                            onHold: { model.startTrackingFromSeed(mode: .hold) },
+                            onCenter: { model.startTrackingFromSeed(mode: .center) },
+                            onStatic: { model.addStaticFromBox() },
+                            onDelete: { model.deleteBoxOrKeyframe() }
                         )
                     } else if let tracked = model.overlayTrackBoxUI(at: model.currentTime) {
                         NeonBoxShape(normalized: tracked, imageFrame: layout.imageFrame)
@@ -825,7 +942,7 @@ struct TrackerRootView: View {
     private func cameraDragGesture(layout: PreviewImageLayout) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                guard !model.showSourceUnwrap, !model.isPlaying, !model.isBusy else { return }
+                guard !model.isPlaying, !model.isBusy else { return }
                 // Don't pan the camera when the pointer is inside the editable box.
                 if let box = model.seedBoxUI {
                     let p = layout.normalizedPoint(value.startLocation)
@@ -841,7 +958,7 @@ struct TrackerRootView: View {
             .onEnded { value in
                 let wasClick = hypot(value.translation.width, value.translation.height) < 4
                 lastDragTranslation = .zero
-                guard wasClick, !model.showSourceUnwrap, !model.isBusy else { return }
+                guard wasClick, !model.isBusy else { return }
                 let p = layout.normalizedPoint(value.location)
                 guard layout.imageFrame.contains(value.location) else { return }
                 model.clickPreview(normalizedSwiftUI: p)
@@ -849,114 +966,143 @@ struct TrackerRootView: View {
     }
 
     private var sidePanel: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Camera").font(.headline)
-                Picker("Lens", selection: $model.pose.projection) {
-                    Text("Fishbowl").tag(ReframeProjection.stereographic)
-                    Text("Straight lines").tag(ReframeProjection.rectilinear)
-                    Text("Panini").tag(ReframeProjection.panini)
-                }
-                .onChange(of: model.pose.projection) { _, _ in
-                    model.invalidatePlaybackCacheForSettings()
-                    try? model.refreshPreview()
-                }
-                labeledSlider("Pan", value: $model.pose.panDeg, range: -180...180)
-                labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
-                labeledSlider("FOV", value: $model.pose.fovDeg, range: 40...170)
-                Toggle("Auto-zoom", isOn: $model.autoZoom)
-                Toggle("Show source unwrap", isOn: $model.showSourceUnwrap)
-                    .onChange(of: model.showSourceUnwrap) { _, _ in
-                        model.invalidatePlaybackCacheForSettings()
-                        try? model.refreshPreview()
-                    }
-                Text("Click to place box · drag box/handles to fix · Track to follow")
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Keyframes")
+                .font(.headline)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(String(format: "FOV: %.0f°", model.pose.fovDeg))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button("Apply Pose") { try? model.refreshPreview() }
-
-                Divider()
-                Text("Framing").font(.headline)
-                Picker("Aspect", selection: $model.aspectPreset) {
-                    ForEach(AspectPreset.allCases) { p in
-                        Text(p.rawValue).tag(p)
-                    }
-                }
-                .disabled(model.useCustomFraming)
-                .onChange(of: model.aspectPreset) { _, _ in
-                    model.invalidatePlaybackCacheForSettings()
-                    try? model.refreshPreview()
-                }
-                Toggle("Custom size", isOn: $model.useCustomFraming)
-                    .onChange(of: model.useCustomFraming) { _, _ in
-                        model.invalidatePlaybackCacheForSettings()
+                Slider(value: $model.pose.fovDeg, in: 40...170)
+                    .onChange(of: model.pose.fovDeg) { _, _ in
+                        guard !model.isPlaying else { return }
                         try? model.refreshPreview()
                     }
-                if model.useCustomFraming {
-                    HStack {
-                        TextField("W", text: $model.customWidth)
-                        TextField("H", text: $model.customHeight)
-                        Button("Apply") {
-                            model.invalidatePlaybackCacheForSettings()
-                            try? model.refreshPreview()
+                Text("Click to place box · Hold / Center / Static under it")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    let sorted = model.sortedUserKeyframes
+                    ForEach(Array(sorted.enumerated()), id: \.element.id) { index, kf in
+                        if index > 0 {
+                            transitionRow(for: kf)
                         }
+                        keyframeRow(kf)
                     }
+                    if sorted.isEmpty {
+                        Text("No keyframes yet")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func transitionRow(for kf: UserKeyframe) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text("Transition")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Slider(
+                value: Binding(
+                    get: {
+                        model.userKeyframes.first(where: { $0.id == kf.id })?.transitionInSeconds
+                            ?? kf.transitionInSeconds
+                    },
+                    set: { model.setTransitionIn(id: kf.id, seconds: $0) }
+                ),
+                in: 0...2,
+                step: 0.05
+            )
+            Text(String(
+                format: "%.2fs",
+                model.userKeyframes.first(where: { $0.id == kf.id })?.transitionInSeconds
+                    ?? kf.transitionInSeconds
+            ))
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .frame(width: 40, alignment: .trailing)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    private func keyframeRow(_ kf: UserKeyframe) -> some View {
+        let selected = model.selectedKeyframeID == kf.id
+        return HStack(alignment: .center, spacing: 10) {
+            Group {
+                if let thumb = kf.thumbnail {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(16 / 9, contentMode: .fill)
                 } else {
-                    Stepper("Long edge: \(model.longEdge)", value: $model.longEdge, in: 640...3840, step: 160)
-                        .onChange(of: model.longEdge) { _, _ in
-                            model.invalidatePlaybackCacheForSettings()
-                            try? model.refreshPreview()
-                        }
-                }
-                Toggle("Export HEVC", isOn: $model.useHEVC)
-
-                Divider()
-                Text("Handoff ease").font(.headline)
-                Slider(value: $model.easeSeconds, in: 0...2, step: 0.05) {
-                    Text(String(format: "%.2fs", model.easeSeconds))
-                }
-                .onChange(of: model.easeSeconds) { _, _ in
-                    model.recomputeMerged()
-                }
-
-                Divider()
-                Text("Segments (\(model.segments.count))").font(.headline)
-                ForEach(Array(model.segments.enumerated()), id: \.element.id) { idx, seg in
-                    Text(String(
-                        format: "#%d  %.2f–%.2fs  (%d keys)",
-                        idx + 1, seg.startTime, seg.endTime, seg.keyframes.count
-                    ))
-                    .font(.caption.monospaced())
-                }
-
-                Divider()
-                Text("Detections").font(.headline)
-                ForEach(model.detections) { d in
-                    Button(String(
-                        format: "Subject %.2f @ (%.2f, %.2f)",
-                        d.confidence, d.equirectUV.x, d.equirectUV.y
-                    )) {
-                        model.selectSubject(d)
-                    }
-                    .disabled(model.isBusy)
-                }
-
-                Divider()
-                Text("Keyframes (\(model.keyframes.count))").font(.headline)
-                ForEach(model.keyframes.prefix(40)) { kf in
-                    Text(String(
-                        format: "t=%.2fs  pan=%.1f tilt=%.1f fov=%.0f",
-                        kf.timeSeconds, kf.pose.panDeg, kf.pose.tiltDeg, kf.pose.fovDeg
-                    ))
-                    .font(.caption.monospaced())
-                }
-                if model.keyframes.count > 40 {
-                    Text("… \(model.keyframes.count - 40) more")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Color.secondary.opacity(0.2)
                 }
             }
-            .padding(12)
+            .frame(width: 72, height: 40)
+            .clipped()
+            .cornerRadius(4)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(String(format: "%.2fs", kf.timeSeconds))
+                    .font(.caption.monospaced())
+                Text(modeBadgeTitle(kf.mode))
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(modeBadgeColor(kf.mode).opacity(0.2))
+                    .cornerRadius(4)
+            }
+
+            Spacer(minLength: 0)
+
+            Button {
+                model.deleteKeyframe(id: kf.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.isBusy)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectKeyframe(kf) }
+    }
+
+    private func modeBadgeTitle(_ mode: UserKeyframeMode) -> String {
+        switch mode {
+        case .hold: return "Hold"
+        case .center: return "Center"
+        case .static: return "Static"
+        }
+    }
+
+    private func modeBadgeColor(_ mode: UserKeyframeMode) -> Color {
+        switch mode {
+        case .hold: return .orange
+        case .center: return .green
+        case .static: return .blue
         }
     }
 
@@ -993,21 +1139,6 @@ struct TrackerRootView: View {
             }
         }
         .padding(8)
-    }
-
-    private func labeledSlider(
-        _ title: String,
-        value: Binding<Float>,
-        range: ClosedRange<Float>
-    ) -> some View {
-        VStack(alignment: .leading) {
-            Text("\(title): \(value.wrappedValue, specifier: "%.1f")")
-            Slider(value: value, in: range)
-            .onChange(of: value.wrappedValue) { _, _ in
-                guard !model.isPlaying else { return }
-                try? model.refreshPreview()
-            }
-        }
     }
 }
 
@@ -1047,6 +1178,65 @@ private struct NeonBoxShape: Shape {
             height: normalized.height * imageFrame.height
         )
         return Path(r.integral)
+    }
+}
+
+/// Compact Hold / Center / Static / trash bar anchored under the seed box.
+private struct SeedBoxActionBar: View {
+    let box: CGRect
+    let imageFrame: CGRect
+    let isBusy: Bool
+    let onHold: () -> Void
+    let onCenter: () -> Void
+    let onStatic: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        let pixel = CGRect(
+            x: imageFrame.minX + box.minX * imageFrame.width,
+            y: imageFrame.minY + box.minY * imageFrame.height,
+            width: max(box.width * imageFrame.width, 8),
+            height: max(box.height * imageFrame.height, 8)
+        )
+        HStack(spacing: 6) {
+            actionButton("Hold", action: onHold)
+            actionButton("Center", action: onCenter)
+            actionButton("Static", action: onStatic)
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.red.opacity(0.85))
+                    .cornerRadius(5)
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+        }
+        .padding(4)
+        .background(.ultraThinMaterial)
+        .cornerRadius(8)
+        .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+        .position(
+            x: pixel.midX,
+            y: min(pixel.maxY + 22, imageFrame.maxY - 16)
+        )
+        .allowsHitTesting(!isBusy)
+    }
+
+    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.72))
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
     }
 }
 
