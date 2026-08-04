@@ -311,7 +311,8 @@ enum SubjectTrackerBridge {
     static func cgImage(_ texture: MTLTexture) throws -> CGImage {
         let pixels = TextureIO.readPixels(texture)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        // ReframeEngine writes rgba8Unorm — match that layout (not BGRA).
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let image = CGImage(
                 width: texture.width,
