@@ -82,6 +82,50 @@ public enum GPMFLeveling {
         )
     }
 
+    /// Kill GRAV noise that shows up as horizon roll wobble in the stitched equirect.
+    ///
+    /// - Pitch is EMA-smoothed (`pitchTauSeconds`).
+    /// - Roll is locked to the median of the (lightly smoothed) series so the horizon
+    ///   does not rock with IMU noise. Real intentional rolls are rare on a MAX selfie stick.
+    public static func stabilize(
+        _ samples: [LevelingSample],
+        pitchTauSeconds: Double = 1.25,
+        rollPrefilterTauSeconds: Double = 0.35
+    ) -> [LevelingSample] {
+        guard samples.count >= 2 else { return samples }
+
+        let pre = ema(samples, rollTau: rollPrefilterTauSeconds, pitchTau: pitchTauSeconds)
+        let rolls = pre.map(\.rollDeg).sorted()
+        let lockedRoll = rolls[rolls.count / 2]
+        return pre.map {
+            LevelingSample(timeSeconds: $0.timeSeconds, rollDeg: lockedRoll, pitchDeg: $0.pitchDeg)
+        }
+    }
+
+    /// Causal exponential moving average on roll/pitch (time-aware).
+    public static func ema(
+        _ samples: [LevelingSample],
+        rollTau: Double,
+        pitchTau: Double
+    ) -> [LevelingSample] {
+        guard let first = samples.first else { return [] }
+        var out: [LevelingSample] = []
+        var roll = first.rollDeg
+        var pitch = first.pitchDeg
+        var prevT = first.timeSeconds
+        out.append(first)
+        for s in samples.dropFirst() {
+            let dt = max(s.timeSeconds - prevT, 1e-4)
+            prevT = s.timeSeconds
+            let aRoll = Float(1 - exp(-dt / max(rollTau, 1e-3)))
+            let aPitch = Float(1 - exp(-dt / max(pitchTau, 1e-3)))
+            roll += aRoll * (s.rollDeg - roll)
+            pitch += aPitch * (s.pitchDeg - pitch)
+            out.append(LevelingSample(timeSeconds: s.timeSeconds, rollDeg: roll, pitchDeg: pitch))
+        }
+        return out
+    }
+
     /// Resample to one leveling value per frame timestamp.
     public static func resample(samples: [LevelingSample], frameCount: Int, fps: Double) -> [LevelingSample] {
         guard frameCount > 0, fps > 0 else { return [] }

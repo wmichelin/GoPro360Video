@@ -112,6 +112,22 @@ final class GPMFTests: XCTestCase {
         }
     }
 
+    func testStabilizeLocksRoll() {
+        let noisy: [LevelingSample] = (0..<120).map { i in
+            let t = Double(i) / 30.0
+            return LevelingSample(
+                timeSeconds: t,
+                rollDeg: Float(sin(Double(i) * 0.7)) * 8,
+                pitchDeg: 5 + Float(sin(Double(i) * 0.05)) * 2
+            )
+        }
+        let stable = GPMFLeveling.stabilize(noisy)
+        XCTAssertEqual(Set(stable.map(\.rollDeg)).count, 1, "roll should be constant after stabilize")
+        let pitchRange = stable.map(\.pitchDeg).max()! - stable.map(\.pitchDeg).min()!
+        let rawPitchRange = noisy.map(\.pitchDeg).max()! - noisy.map(\.pitchDeg).min()!
+        XCTAssertLessThan(pitchRange, rawPitchRange)
+    }
+
     private func findRepoRoot() -> URL {
         var url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         for _ in 0..<6 {

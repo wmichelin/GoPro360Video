@@ -98,6 +98,9 @@ public enum VideoStitcher {
             if leveling.isEmpty, FileManager.default.fileExists(atPath: ref.path) {
                 leveling = (try? GPMFLeveling.loadLeveling(gpmdURL: ref)) ?? []
             }
+            if !leveling.isEmpty {
+                leveling = GPMFLeveling.stabilize(leveling)
+            }
         }
 
         // ONE reader for both video tracks (two readers on one asset deadlock / starve).
