@@ -44,6 +44,10 @@ final class TrackerModel: ObservableObject {
     @Published var keyframes: [CameraKeyframe] = []
     @Published var segments: [TrackSegment] = []
     @Published var detections: [DetectedSubject] = []
+    /// Editable seed box in SwiftUI-normalized preview coords (origin top-left).
+    @Published var seedBoxUI: CGRect?
+    /// Samples from the last finished track — used to draw the live green box while scrubbing.
+    @Published var trackOverlaySamples: [SubjectSample] = []
     @Published var mediaURL: URL?
     @Published var duration: Double = 0
     @Published var currentTime: Double = 0
@@ -111,6 +115,8 @@ final class TrackerModel: ObservableObject {
         segments = []
         keyframes = []
         detections = []
+        seedBoxUI = nil
+        trackOverlaySamples = []
         do {
             let engine = try ReframeEngine()
             reframeEngine = engine
@@ -411,29 +417,90 @@ final class TrackerModel: ObservableObject {
                 pose: pose,
                 perspectiveSize: .init(framing.width, framing.height)
             )
-            status = "Found \(detections.count) subject(s) — click one in the view"
+            if let first = detections.first {
+                setSeed(from: first)
+                status = "Found \(detections.count) — adjust green box, then Track"
+            } else {
+                seedBoxUI = nil
+                status = "No subjects found"
+            }
             try refreshPreview()
         } catch {
             status = error.localizedDescription
         }
     }
 
+    /// Click places / recenters an editable seed box (does not start tracking).
     func clickPreview(normalizedSwiftUI: CGPoint) {
-        // Framed camera view: UI top-left → Vision bottom-left → equirect UV.
-        let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
-        let aspect = Float(framing.width) / Float(max(framing.height, 1))
-        let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
         let box = CGRect(
-            x: max(0, vision.x - 0.08),
-            y: max(0, vision.y - 0.12),
+            x: min(max(normalizedSwiftUI.x - 0.08, 0), 0.84),
+            y: min(max(normalizedSwiftUI.y - 0.12, 0), 0.76),
             width: 0.16,
             height: 0.24
         )
-        track(subject: DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1), append: true)
+        seedBoxUI = box
+        status = "Adjust green box, then Track"
     }
 
     func selectSubject(_ subject: DetectedSubject) {
-        track(subject: subject, append: true)
+        setSeed(from: subject)
+        status = "Adjust green box, then Track"
+    }
+
+    func setSeed(from subject: DetectedSubject) {
+        seedBoxUI = visionBoxToUI(subject.normalizedBox)
+    }
+
+    func startTrackingFromSeed() {
+        guard let ui = seedBoxUI else {
+            status = "Click the preview or Detect a subject first"
+            return
+        }
+        let vision = uiBoxToVision(ui)
+        let center = CGPoint(x: vision.midX, y: vision.midY)
+        let aspect = Float(framing.width) / Float(max(framing.height, 1))
+        let uv = SubjectTracker.perspectivePointToEquirectUV(center, pose: pose, aspect: aspect)
+        track(
+            subject: DetectedSubject(equirectUV: uv, normalizedBox: vision, confidence: 1),
+            append: true
+        )
+    }
+
+    /// Box to draw while scrubbing/playing after a track (Vision→UI), if subject is in frame.
+    func overlayTrackBoxUI(at time: Double) -> CGRect? {
+        guard !trackOverlaySamples.isEmpty else { return nil }
+        let sorted = trackOverlaySamples.sorted { $0.timeSeconds < $1.timeSeconds }
+        guard let first = sorted.first, let last = sorted.last else { return nil }
+        let sample: SubjectSample
+        if time <= first.timeSeconds {
+            sample = first
+        } else if time >= last.timeSeconds {
+            sample = last
+        } else {
+            var lo = 0, hi = sorted.count - 1
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2
+                if sorted[mid].timeSeconds <= time { lo = mid } else { hi = mid }
+            }
+            sample = sorted[lo]
+        }
+        let aspect = Float(framing.width) / Float(max(framing.height, 1))
+        let playPose = keyframes.isEmpty ? pose : KeyframeSynthesis.pose(at: time, in: keyframes)
+        guard let visionPt = SubjectTracker.equirectUVToPerspectivePoint(
+            sample.equirectUV, pose: playPose, aspect: aspect
+        ) else { return nil }
+        let w = CGFloat(max(sample.boxSize.x, 0.04))
+        let h = CGFloat(max(sample.boxSize.y, 0.04))
+        let vision = CGRect(x: visionPt.x - w * 0.5, y: visionPt.y - h * 0.5, width: w, height: h)
+        return visionBoxToUI(vision)
+    }
+
+    private func visionBoxToUI(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
+    }
+
+    private func uiBoxToVision(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
     }
 
     func clearSegments() {
@@ -441,6 +508,7 @@ final class TrackerModel: ObservableObject {
         invalidatePlaybackCache()
         segments = []
         keyframes = []
+        trackOverlaySamples = []
         status = "Cleared segments"
     }
 
@@ -500,6 +568,8 @@ final class TrackerModel: ObservableObject {
                     } else {
                         self.segments = [segment]
                     }
+                    self.trackOverlaySamples = track
+                    self.seedBoxUI = nil
                     self.recomputeMerged()
                     self.isBusy = false
                     self.status = "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
@@ -668,6 +738,8 @@ struct TrackerRootView: View {
             Button("Open…") { model.open() }
             Button("Detect") { model.detect() }
                 .disabled(model.mediaURL == nil || model.isBusy)
+            Button("Track") { model.startTrackingFromSeed() }
+                .disabled(model.mediaURL == nil || model.isBusy || model.seedBoxUI == nil)
             Button("Clear Segments") { model.clearSegments() }
                 .disabled(model.segments.isEmpty || model.isBusy)
             Button("Export Flat…") { model.exportFlat() }
@@ -686,6 +758,7 @@ struct TrackerRootView: View {
 
     private var previewPane: some View {
         GeometryReader { geo in
+            let layout = PreviewImageLayout(container: geo.size, aspect: model.previewAspect)
             ZStack {
                 Color.black
                 if let img = model.previewImage {
@@ -693,43 +766,67 @@ struct TrackerRootView: View {
                         .resizable()
                         .aspectRatio(model.previewAspect, contentMode: .fit)
                         .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    guard !model.showSourceUnwrap else { return }
-                                    let dx = value.translation.width - lastDragTranslation.width
-                                    let dy = value.translation.height - lastDragTranslation.height
-                                    lastDragTranslation = value.translation
-                                    if hypot(value.translation.width, value.translation.height) >= 4 {
-                                        model.panBy(dx: dx, dy: dy)
-                                    }
-                                }
-                                .onEnded { value in
-                                    let size = geo.size
-                                    let aspect = model.previewAspect
-                                    let imgW = min(size.width, size.height * aspect)
-                                    let imgH = imgW / aspect
-                                    let origin = CGPoint(
-                                        x: (size.width - imgW) / 2,
-                                        y: (size.height - imgH) / 2
-                                    )
-                                    let lx = (value.location.x - origin.x) / imgW
-                                    let ly = (value.location.y - origin.y) / imgH
-                                    let wasClick = hypot(
-                                        value.translation.width,
-                                        value.translation.height
-                                    ) < 4
-                                    lastDragTranslation = .zero
-                                    guard wasClick, lx >= 0, lx <= 1, ly >= 0, ly <= 1 else { return }
-                                    model.clickPreview(normalizedSwiftUI: CGPoint(x: lx, y: ly))
-                                }
+                        .gesture(cameraDragGesture(layout: layout))
+
+                    // Detection outlines (read-only).
+                    ForEach(model.detections) { d in
+                        let ui = CGRect(
+                            x: d.normalizedBox.minX,
+                            y: 1 - d.normalizedBox.maxY,
+                            width: d.normalizedBox.width,
+                            height: d.normalizedBox.height
                         )
+                        NeonBoxShape(normalized: ui, imageFrame: layout.imageFrame)
+                            .stroke(Color.green.opacity(0.45), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Editable seed / active track box.
+                    if model.seedBoxUI != nil {
+                        EditableNeonTrackBox(
+                            box: Binding(
+                                get: { model.seedBoxUI ?? .zero },
+                                set: { model.seedBoxUI = $0 }
+                            ),
+                            imageFrame: layout.imageFrame
+                        )
+                    } else if let tracked = model.overlayTrackBoxUI(at: model.currentTime) {
+                        NeonBoxShape(normalized: tracked, imageFrame: layout.imageFrame)
+                            .stroke(Color(red: 0.2, green: 1.0, blue: 0.3), lineWidth: 2)
+                            .allowsHitTesting(false)
+                    }
                 } else {
                     Text("No clip loaded").foregroundStyle(.white.opacity(0.7))
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func cameraDragGesture(layout: PreviewImageLayout) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                guard !model.showSourceUnwrap, !model.isPlaying, !model.isBusy else { return }
+                // Don't pan the camera when the pointer is inside the editable box.
+                if let box = model.seedBoxUI {
+                    let p = layout.normalizedPoint(value.startLocation)
+                    if box.insetBy(dx: -0.02, dy: -0.02).contains(p) { return }
+                }
+                let dx = value.translation.width - lastDragTranslation.width
+                let dy = value.translation.height - lastDragTranslation.height
+                lastDragTranslation = value.translation
+                if hypot(value.translation.width, value.translation.height) >= 4 {
+                    model.panBy(dx: dx, dy: dy)
+                }
+            }
+            .onEnded { value in
+                let wasClick = hypot(value.translation.width, value.translation.height) < 4
+                lastDragTranslation = .zero
+                guard wasClick, !model.showSourceUnwrap, !model.isBusy else { return }
+                let p = layout.normalizedPoint(value.location)
+                guard layout.imageFrame.contains(value.location) else { return }
+                model.clickPreview(normalizedSwiftUI: p)
+            }
     }
 
     private var sidePanel: some View {
@@ -754,7 +851,7 @@ struct TrackerRootView: View {
                         model.invalidatePlaybackCacheForSettings()
                         try? model.refreshPreview()
                     }
-                Text("Drag to look · click to track · Fishbowl = spherical warp")
+                Text("Click to place box · drag box/handles to fix · Track to follow")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Apply Pose") { try? model.refreshPreview() }
@@ -892,5 +989,151 @@ struct TrackerRootView: View {
                 try? model.refreshPreview()
             }
         }
+    }
+}
+
+// MARK: - Track box overlay
+
+private struct PreviewImageLayout {
+    let container: CGSize
+    let aspect: CGFloat
+
+    var imageFrame: CGRect {
+        let imgW = min(container.width, container.height * aspect)
+        let imgH = imgW / aspect
+        return CGRect(
+            x: (container.width - imgW) / 2,
+            y: (container.height - imgH) / 2,
+            width: imgW,
+            height: imgH
+        )
+    }
+
+    func normalizedPoint(_ p: CGPoint) -> CGPoint {
+        let f = imageFrame
+        guard f.width > 0, f.height > 0 else { return .zero }
+        return CGPoint(x: (p.x - f.minX) / f.width, y: (p.y - f.minY) / f.height)
+    }
+}
+
+private struct NeonBoxShape: Shape {
+    var normalized: CGRect
+    var imageFrame: CGRect
+
+    func path(in _: CGRect) -> Path {
+        let r = CGRect(
+            x: imageFrame.minX + normalized.minX * imageFrame.width,
+            y: imageFrame.minY + normalized.minY * imageFrame.height,
+            width: normalized.width * imageFrame.width,
+            height: normalized.height * imageFrame.height
+        )
+        return Path(r.integral)
+    }
+}
+
+/// Neon green box with move (interior) + resize (corner handles).
+private struct EditableNeonTrackBox: View {
+    @Binding var box: CGRect
+    let imageFrame: CGRect
+
+    private let neon = Color(red: 0.15, green: 1.0, blue: 0.35)
+    private let handle: CGFloat = 10
+
+    private enum Handle: CaseIterable, Hashable {
+        case move, topLeft, topRight, bottomLeft, bottomRight
+    }
+
+    @State private var active: Handle?
+    @State private var startBox: CGRect = .zero
+
+    var body: some View {
+        let pixel = CGRect(
+            x: imageFrame.minX + box.minX * imageFrame.width,
+            y: imageFrame.minY + box.minY * imageFrame.height,
+            width: max(box.width * imageFrame.width, 8),
+            height: max(box.height * imageFrame.height, 8)
+        )
+
+        ZStack(alignment: .topLeading) {
+            NeonBoxShape(normalized: box, imageFrame: imageFrame)
+                .stroke(neon, lineWidth: 2.5)
+                .shadow(color: neon.opacity(0.8), radius: 4)
+                .contentShape(NeonBoxShape(normalized: box, imageFrame: imageFrame))
+                .gesture(drag(.move))
+
+            ForEach(Array(Handle.allCases.dropFirst()), id: \.self) { h in
+                Circle()
+                    .fill(neon)
+                    .frame(width: handle, height: handle)
+                    .shadow(color: neon.opacity(0.9), radius: 3)
+                    .position(handlePoint(h, in: pixel))
+                    .gesture(drag(h))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func handlePoint(_ h: Handle, in r: CGRect) -> CGPoint {
+        switch h {
+        case .move: return CGPoint(x: r.midX, y: r.midY)
+        case .topLeft: return CGPoint(x: r.minX, y: r.minY)
+        case .topRight: return CGPoint(x: r.maxX, y: r.minY)
+        case .bottomLeft: return CGPoint(x: r.minX, y: r.maxY)
+        case .bottomRight: return CGPoint(x: r.maxX, y: r.maxY)
+        }
+    }
+
+    private func drag(_ handle: Handle) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if active == nil {
+                    active = handle
+                    startBox = box
+                }
+                guard active == handle, imageFrame.width > 1, imageFrame.height > 1 else { return }
+                let dx = value.translation.width / imageFrame.width
+                let dy = value.translation.height / imageFrame.height
+                var b = startBox
+                switch handle {
+                case .move:
+                    b.origin.x += dx
+                    b.origin.y += dy
+                case .topLeft:
+                    b.origin.x += dx
+                    b.origin.y += dy
+                    b.size.width -= dx
+                    b.size.height -= dy
+                case .topRight:
+                    b.origin.y += dy
+                    b.size.width += dx
+                    b.size.height -= dy
+                case .bottomLeft:
+                    b.origin.x += dx
+                    b.size.width -= dx
+                    b.size.height += dy
+                case .bottomRight:
+                    b.size.width += dx
+                    b.size.height += dy
+                }
+                box = clampBox(b)
+            }
+            .onEnded { _ in
+                active = nil
+            }
+    }
+
+    private func clampBox(_ r: CGRect) -> CGRect {
+        var b = r
+        if b.width < 0.04 {
+            b.size.width = 0.04
+        }
+        if b.height < 0.04 {
+            b.size.height = 0.04
+        }
+        if b.maxX > 1 { b.origin.x = 1 - b.width }
+        if b.maxY > 1 { b.origin.y = 1 - b.height }
+        b.origin.x = min(max(b.origin.x, 0), 1 - b.width)
+        b.origin.y = min(max(b.origin.y, 0), 1 - b.height)
+        return b
     }
 }

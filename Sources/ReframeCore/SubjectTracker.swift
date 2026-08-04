@@ -144,6 +144,32 @@ public enum SubjectTracker {
         return .init(u, v)
     }
 
+    /// Inverse of `perspectivePointToEquirectUV` (rectilinear unproject). Returns nil if behind camera.
+    public static func equirectUVToPerspectivePoint(
+        _ uv: SIMD2<Float>,
+        pose: CameraPose,
+        aspect: Float
+    ) -> CGPoint? {
+        let lon = (uv.x - 0.5) * 2 * Float.pi
+        let lat = (0.5 - uv.y) * Float.pi
+        let cl = cos(lat)
+        var dir = SIMD3<Float>(cl * sin(lon), sin(lat), cl * cos(lon))
+        // Inverse of rotateYPR(pan, tilt, roll): apply -roll, -tilt, -pan in reverse order.
+        dir = rotateYPR(dir, pan: -pose.panDeg * .pi / 180, tilt: 0, roll: 0)
+        dir = rotateYPR(dir, pan: 0, tilt: -pose.tiltDeg * .pi / 180, roll: 0)
+        dir = rotateYPR(dir, pan: 0, tilt: 0, roll: -pose.rollDeg * .pi / 180)
+        guard dir.z > 1e-4 else { return nil }
+        let fov = pose.fovDeg * .pi / 180
+        let t = tan(fov * 0.5)
+        let ndcAspectX = (dir.x / dir.z) / t
+        let ndcY = -(dir.y / dir.z) / t
+        let ndcX = ndcAspectX / max(aspect, 1e-4)
+        let x = CGFloat(ndcX * 0.5 + 0.5)
+        let y = CGFloat(1 - (ndcY * 0.5 + 0.5)) // back to Vision bottom-left
+        guard x > -0.2, x < 1.2, y > -0.2, y < 1.2 else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
     private static func rotateYPR(_ v: SIMD3<Float>, pan: Float, tilt: Float, roll: Float) -> SIMD3<Float> {
         let cr = cos(roll), sr = sin(roll)
         let vr = SIMD3<Float>(cr * v.x - sr * v.y, sr * v.x + cr * v.y, v.z)
