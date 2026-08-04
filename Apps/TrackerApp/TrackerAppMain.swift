@@ -11,7 +11,7 @@ struct TrackerAppMain: App {
     var body: some Scene {
         WindowGroup("MAX Tracker") {
             TrackerRootView()
-                .frame(minWidth: 960, minHeight: 640)
+                .frame(minWidth: 1100, minHeight: 720)
         }
     }
 }
@@ -21,15 +21,40 @@ final class TrackerModel: ObservableObject {
     @Published var status = "Open a stitched equirectangular .mov"
     @Published var pose = CameraPose.default
     @Published var keyframes: [CameraKeyframe] = []
+    @Published var segments: [TrackSegment] = []
     @Published var detections: [DetectedSubject] = []
     @Published var mediaURL: URL?
     @Published var duration: Double = 0
     @Published var currentTime: Double = 0
     @Published var previewImage: NSImage?
+    @Published var autoZoom = false
+    @Published var easeSeconds: Double = 0.5
+    @Published var aspectPreset: AspectPreset = .sixteenNine
+    @Published var useCustomFraming = false
+    @Published var customWidth: String = "1920"
+    @Published var customHeight: String = "1080"
+    @Published var longEdge: Int = 1920
+    @Published var useHEVC = true
+    @Published var isBusy = false
 
     private var reframeEngine: ReframeEngine?
     private var equirectTexture: MTLTexture?
     private var device: MTLDevice?
+    private var asset: AVURLAsset?
+    private var imageGenerator: AVAssetImageGenerator?
+
+    var framing: OutputFraming {
+        if useCustomFraming,
+           let w = Int(customWidth), let h = Int(customHeight),
+           let f = try? OutputFraming.custom(width: w, height: h) {
+            return f
+        }
+        return OutputFraming.preset(aspectPreset, longEdge: longEdge)
+    }
+
+    var previewAspect: CGFloat {
+        CGFloat(framing.width) / CGFloat(max(framing.height, 1))
+    }
 
     func open() {
         let panel = NSOpenPanel()
@@ -41,69 +66,195 @@ final class TrackerModel: ObservableObject {
     func load(url: URL) async {
         mediaURL = url
         status = "Loading…"
+        segments = []
+        keyframes = []
+        detections = []
         do {
             let engine = try ReframeEngine()
             reframeEngine = engine
             device = engine.device
             let asset = AVURLAsset(url: url)
+            self.asset = asset
             duration = try await CMTimeGetSeconds(asset.load(.duration))
+            currentTime = 0
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            let cg = try gen.copyCGImage(at: .zero, actualTime: nil)
-            equirectTexture = try TextureIO.makeTexture(from: cg, device: engine.device)
-            try refreshPreview()
+            gen.requestedTimeToleranceAfter = .zero
+            gen.requestedTimeToleranceBefore = .zero
+            imageGenerator = gen
+            try await refreshFrame(at: 0)
             status = url.lastPathComponent
         } catch {
             status = error.localizedDescription
         }
     }
 
+    func scrub(to time: Double) {
+        currentTime = min(max(0, time), max(duration, 0))
+        Task {
+            do {
+                try await refreshFrame(at: currentTime)
+                if !keyframes.isEmpty {
+                    pose = KeyframeSynthesis.pose(at: currentTime, in: keyframes)
+                    try refreshPreview()
+                }
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+    }
+
+    func refreshFrame(at time: Double) async throws {
+        guard let gen = imageGenerator, let engine = reframeEngine else { return }
+        let cm = CMTime(seconds: time, preferredTimescale: 600)
+        let cg = try gen.copyCGImage(at: cm, actualTime: nil)
+        equirectTexture = try TextureIO.makeTexture(from: cg, device: engine.device)
+        try refreshPreview()
+    }
+
     func refreshPreview() throws {
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
-        let out = try engine.reframe(equirect: equirect, outputWidth: 1280, outputHeight: 720, pose: pose)
+        let out = try engine.reframe(
+            equirect: equirect,
+            outputWidth: framing.width,
+            outputHeight: framing.height,
+            pose: pose
+        )
         previewImage = nsImage(from: out)
     }
 
     func detect() {
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
         do {
-            detections = try SubjectTracker.detectSubjects(equirect: equirect, reframeEngine: engine, pose: pose)
-            status = "Found \(detections.count) subject(s) — click one to track"
+            detections = try SubjectTracker.detectSubjects(
+                equirect: equirect,
+                reframeEngine: engine,
+                pose: pose,
+                perspectiveSize: .init(framing.width, framing.height)
+            )
+            status = "Found \(detections.count) subject(s) — click preview or pick one"
             try refreshPreview()
         } catch {
             status = error.localizedDescription
         }
     }
 
+    func clickPreview(normalizedSwiftUI: CGPoint) {
+        // SwiftUI top-left → Vision bottom-left
+        let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
+        let aspect = Float(framing.width) / Float(max(framing.height, 1))
+        let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
+        let box = CGRect(x: max(0, vision.x - 0.08), y: max(0, vision.y - 0.12), width: 0.16, height: 0.24)
+        let subject = DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1)
+        track(subject: subject, append: true)
+    }
+
     func selectSubject(_ subject: DetectedSubject) {
+        track(subject: subject, append: true)
+    }
+
+    func clearSegments() {
+        segments = []
+        keyframes = []
+        status = "Cleared segments"
+    }
+
+    func recomputeMerged() {
+        keyframes = SegmentTimeline.mergedKeyframes(
+            segments: segments,
+            easeSeconds: easeSeconds
+        )
+        if !keyframes.isEmpty {
+            pose = KeyframeSynthesis.pose(at: currentTime, in: keyframes)
+            try? refreshPreview()
+        }
+    }
+
+    private func track(subject: DetectedSubject, append: Bool) {
         guard let url = mediaURL else { return }
+        isBusy = true
         status = "Tracking…"
+        let seedTime = currentTime
+        let zoom = autoZoom
+        let fov = pose.fovDeg
         Task {
             do {
                 let engine = try ReframeEngine()
                 let track = try await SubjectTracker.trackSubject(
                     assetURL: url,
-                    seedTime: currentTime,
+                    seedTime: seedTime,
                     seedEquirectUV: subject.equirectUV,
                     seedBox: subject.normalizedBox,
                     reframeEngine: engine,
-                    fovDeg: pose.fovDeg
+                    fovDeg: fov
                 ) { [weak self] p in
                     Task { @MainActor in
                         self?.status = String(format: "Tracking… %.0f%%", p * 100)
                     }
                 }
-                let keys = KeyframeSynthesis.synthesize(track: track, fovDeg: pose.fovDeg)
+                let keys = KeyframeSynthesis.synthesize(
+                    track: track,
+                    fovDeg: fov,
+                    autoZoom: zoom
+                )
+                let endTime = track.last?.timeSeconds ?? seedTime
+                let segment = TrackSegment(
+                    startTime: seedTime,
+                    endTime: endTime,
+                    keyframes: keys
+                )
                 await MainActor.run {
-                    self.keyframes = keys
-                    self.status = "Tracked \(track.count) samples → \(keys.count) keyframes"
-                    if let first = keys.first {
-                        self.pose = first.pose
-                        try? self.refreshPreview()
+                    if append {
+                        self.segments.append(segment)
+                    } else {
+                        self.segments = [segment]
                     }
+                    self.recomputeMerged()
+                    self.isBusy = false
+                    self.status = "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
                 }
             } catch {
-                await MainActor.run { self.status = error.localizedDescription }
+                await MainActor.run {
+                    self.isBusy = false
+                    self.status = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func exportFlat() {
+        guard let url = mediaURL else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
+        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "_flat.mov"
+        guard panel.runModal() == .OK, let out = panel.url else { return }
+        isBusy = true
+        status = "Export…"
+        let framing = self.framing
+        let keys = keyframes
+        let hevc = useHEVC
+        Task {
+            do {
+                try await FlatVideoExporter.export(
+                    equirectURL: url,
+                    outputURL: out,
+                    keyframes: keys,
+                    options: FlatExportOptions(framing: framing, useHEVC: hevc) { p in
+                        Task { @MainActor in
+                            self.status = String(format: "Export… %.0f%%", p * 100)
+                        }
+                    }
+                )
+                await MainActor.run {
+                    self.isBusy = false
+                    self.status = "Wrote \(out.lastPathComponent)"
+                    NSWorkspace.shared.activateFileViewerSelecting([out])
+                }
+            } catch {
+                await MainActor.run {
+                    self.isBusy = false
+                    self.status = error.localizedDescription
+                }
             }
         }
     }
@@ -171,62 +322,195 @@ struct TrackerRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button("Open…") { model.open() }
-                Button("Detect Subjects") { model.detect() }
-                    .disabled(model.mediaURL == nil)
-                Button("Export FCPXML") { model.exportFCPXML() }
-                    .disabled(model.keyframes.isEmpty)
-                Spacer()
-                Text(model.status).foregroundStyle(.secondary)
+            toolbar
+            Divider()
+            HStack(alignment: .top, spacing: 0) {
+                previewPane
+                Divider()
+                sidePanel
+                    .frame(width: 340)
             }
-            .padding(8)
-
-            HStack(alignment: .top) {
-                ZStack {
-                    if let img = model.previewImage {
-                        Image(nsImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .gesture(DragGesture().onChanged { value in
-                                model.panBy(dx: value.translation.width / 20, dy: value.translation.height / 20)
-                            })
-                    } else {
-                        Color.black.opacity(0.85)
-                        Text("No clip loaded").foregroundStyle(.white)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Camera").font(.headline)
-                    labeledSlider("Pan", value: $model.pose.panDeg, range: -180...180)
-                    labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
-                    labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
-                    Button("Apply Pose") { try? model.refreshPreview() }
-
-                    Divider()
-                    Text("Detections").font(.headline)
-                    ForEach(model.detections) { d in
-                        Button("Subject \(d.confidence, specifier: "%.2f") @ (\(d.equirectUV.x, specifier: "%.2f"), \(d.equirectUV.y, specifier: "%.2f"))") {
-                            model.selectSubject(d)
-                        }
-                    }
-
-                    Divider()
-                    Text("Keyframes (\(model.keyframes.count))").font(.headline)
-                    List(model.keyframes) { kf in
-                        Text(String(format: "t=%.2fs  pan=%.1f tilt=%.1f fov=%.0f",
-                                       kf.timeSeconds, kf.pose.panDeg, kf.pose.tiltDeg, kf.pose.fovDeg))
-                    }
-                }
-                .frame(width: 320)
-                .padding(8)
-            }
+            Divider()
+            timelineBar
         }
     }
 
-    private func labeledSlider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>) -> some View {
+    private var toolbar: some View {
+        HStack {
+            Button("Open…") { model.open() }
+            Button("Detect") { model.detect() }
+                .disabled(model.mediaURL == nil || model.isBusy)
+            Button("Clear Segments") { model.clearSegments() }
+                .disabled(model.segments.isEmpty || model.isBusy)
+            Button("Export Flat…") { model.exportFlat() }
+                .disabled(model.mediaURL == nil || model.isBusy)
+            Menu("More") {
+                Button("Export FCPXML…") { model.exportFCPXML() }
+                    .disabled(model.keyframes.isEmpty)
+            }
+            Spacer()
+            Text(model.status)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(8)
+    }
+
+    private var previewPane: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                if let img = model.previewImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(model.previewAspect, contentMode: .fit)
+                        .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onEnded { value in
+                                    let size = geo.size
+                                    let aspect = model.previewAspect
+                                    let imgW = min(size.width, size.height * aspect)
+                                    let imgH = imgW / aspect
+                                    let origin = CGPoint(
+                                        x: (size.width - imgW) / 2,
+                                        y: (size.height - imgH) / 2
+                                    )
+                                    let lx = (value.location.x - origin.x) / imgW
+                                    let ly = (value.location.y - origin.y) / imgH
+                                    guard lx >= 0, lx <= 1, ly >= 0, ly <= 1 else { return }
+                                    if hypot(value.translation.width, value.translation.height) < 4 {
+                                        model.clickPreview(normalizedSwiftUI: CGPoint(x: lx, y: ly))
+                                    }
+                                }
+                                .onChanged { value in
+                                    if hypot(value.translation.width, value.translation.height) >= 4 {
+                                        model.panBy(
+                                            dx: value.translation.width / 40,
+                                            dy: value.translation.height / 40
+                                        )
+                                    }
+                                }
+                        )
+                } else {
+                    Text("No clip loaded").foregroundStyle(.white.opacity(0.7))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var sidePanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Camera").font(.headline)
+                labeledSlider("Pan", value: $model.pose.panDeg, range: -180...180)
+                labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
+                labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
+                Toggle("Auto-zoom", isOn: $model.autoZoom)
+                Button("Apply Pose") { try? model.refreshPreview() }
+
+                Divider()
+                Text("Framing").font(.headline)
+                Picker("Aspect", selection: $model.aspectPreset) {
+                    ForEach(AspectPreset.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .disabled(model.useCustomFraming)
+                .onChange(of: model.aspectPreset) { _, _ in
+                    try? model.refreshPreview()
+                }
+                Toggle("Custom size", isOn: $model.useCustomFraming)
+                    .onChange(of: model.useCustomFraming) { _, _ in
+                        try? model.refreshPreview()
+                    }
+                if model.useCustomFraming {
+                    HStack {
+                        TextField("W", text: $model.customWidth)
+                        TextField("H", text: $model.customHeight)
+                        Button("Apply") { try? model.refreshPreview() }
+                    }
+                } else {
+                    Stepper("Long edge: \(model.longEdge)", value: $model.longEdge, in: 640...3840, step: 160)
+                        .onChange(of: model.longEdge) { _, _ in
+                            try? model.refreshPreview()
+                        }
+                }
+                Toggle("Export HEVC", isOn: $model.useHEVC)
+
+                Divider()
+                Text("Handoff ease").font(.headline)
+                Slider(value: $model.easeSeconds, in: 0...2, step: 0.05) {
+                    Text(String(format: "%.2fs", model.easeSeconds))
+                }
+                .onChange(of: model.easeSeconds) { _, _ in
+                    model.recomputeMerged()
+                }
+
+                Divider()
+                Text("Segments (\(model.segments.count))").font(.headline)
+                ForEach(Array(model.segments.enumerated()), id: \.element.id) { idx, seg in
+                    Text(String(
+                        format: "#%d  %.2f–%.2fs  (%d keys)",
+                        idx + 1, seg.startTime, seg.endTime, seg.keyframes.count
+                    ))
+                    .font(.caption.monospaced())
+                }
+
+                Divider()
+                Text("Detections").font(.headline)
+                ForEach(model.detections) { d in
+                    Button(String(
+                        format: "Subject %.2f @ (%.2f, %.2f)",
+                        d.confidence, d.equirectUV.x, d.equirectUV.y
+                    )) {
+                        model.selectSubject(d)
+                    }
+                    .disabled(model.isBusy)
+                }
+
+                Divider()
+                Text("Keyframes (\(model.keyframes.count))").font(.headline)
+                ForEach(model.keyframes.prefix(40)) { kf in
+                    Text(String(
+                        format: "t=%.2fs  pan=%.1f tilt=%.1f fov=%.0f",
+                        kf.timeSeconds, kf.pose.panDeg, kf.pose.tiltDeg, kf.pose.fovDeg
+                    ))
+                    .font(.caption.monospaced())
+                }
+                if model.keyframes.count > 40 {
+                    Text("… \(model.keyframes.count - 40) more")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    private var timelineBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Slider(
+                value: Binding(
+                    get: { model.currentTime },
+                    set: { model.scrub(to: $0) }
+                ),
+                in: 0...max(model.duration, 0.001)
+            )
+            .disabled(model.mediaURL == nil || model.isBusy)
+            Text(String(format: "%.2f / %.2fs", model.currentTime, model.duration))
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+        }
+        .padding(8)
+    }
+
+    private func labeledSlider(
+        _ title: String,
+        value: Binding<Float>,
+        range: ClosedRange<Float>
+    ) -> some View {
         VStack(alignment: .leading) {
             Text("\(title): \(value.wrappedValue, specifier: "%.1f")")
             Slider(value: value, in: range)

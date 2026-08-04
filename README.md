@@ -8,8 +8,8 @@ Open-source Swift toolkit for GoPro MAX `.360` footage on macOS — stitch dual-
 
 - **Stitcher** — `.360` → 4h×2h equirectangular ProRes 422 HQ (or HEVC), with optional GPMF horizon leveling
 - **ReframeCore** — Metal EAC→equirect stitch + equirect→rectilinear/stereographic/panini/tiny-planet reframe (shared library)
-- **TrackerApp** — click a subject, auto-track, synthesize camera keyframes, export `.fcpxml`
-- **MAX Reframe FxPlug scaffold** — keyframable pan/tilt/roll/FOV for Final Cut Pro (requires Xcode + FxPlug SDK to build)
+- **TrackerApp** — click subjects, multi-segment track with eased handoffs, optional auto-zoom, export a **flat** ProRes/HEVC movie for FCP (aspect presets or custom size)
+- **MAX Reframe FxPlug scaffold** — keyframable pan/tilt/roll/FOV for Final Cut Pro (requires Xcode + FxPlug SDK; not required for the flat-export workflow)
 
 Multi-resolution: dimensions and fps are derived from the input tracks (not hardcoded to 5.6K/30).
 
@@ -62,12 +62,17 @@ targets: [
 
 ## Final Cut Pro workflow
 
-1. Stitch: `stitcher GS010063.360 GS010063_stitched.mov`
-2. Import the `.mov` into FCP
-3. For **reframe-as-flat** editing: set clip **Projection Mode = Rectangular** in the Info inspector, add to a standard timeline, apply **MAX Reframe** (once the FxPlug is installed)
-4. Or open the stitched clip in **TrackerApp**, track a subject, export `.fcpxml`, drag into FCP
+1. Stitch: `stitcher GS010063.360 GS010063_stitched.mov` (add `--hevc` for a smaller file)
+2. Open the stitched clip in **TrackerApp**:
+   ```bash
+   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+   swift run -c release TrackerApp
+   ```
+3. Scrub, click a subject (or Detect → pick one) to track. Scrub again and click another subject to start a new segment; adjust **Handoff ease** so the camera blends between them.
+4. Choose framing (16:9 / 9:16 / 1:1 / 4:5 or custom W×H). Optional **Auto-zoom**.
+5. **Export Flat…** → drop the flat `.mov` on a normal FCP timeline.
 
-If spherical metadata was not injected, set Projection = Equirectangular manually when you want FCP’s native 360 viewer instead of MAX Reframe.
+Optional: **More → Export FCPXML…** for keyframe data (needs the FxPlug to play as a live reframe). For native 360 viewing of the *stitched* clip, set Projection = Equirectangular in FCP.
 
 ## FxPlug install
 
