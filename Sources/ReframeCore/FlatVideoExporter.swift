@@ -1,6 +1,6 @@
 import Foundation
 import AVFoundation
-import CoreVideo
+@preconcurrency import CoreVideo
 import CoreMedia
 @preconcurrency import Metal
 
@@ -268,7 +268,7 @@ private final class FlatVideoPump: @unchecked Sendable {
             let pose = keyframes.isEmpty
                 ? CameraPose.default
                 : KeyframeSynthesis.pose(at: tSec, in: keyframes)
-            let retained = pix
+            nonisolated(unsafe) let retained = pix
             inFlight += 1
 
             metalQueue.async { [self] in
@@ -280,6 +280,7 @@ private final class FlatVideoPump: @unchecked Sendable {
                         outputHeight: framing.height,
                         pose: pose
                     )
+                    nonisolated(unsafe) let outTexSend = outTex
                     guard let writeQueue else { return }
                     writeQueue.async { [self] in
                         inFlight -= 1
@@ -293,7 +294,7 @@ private final class FlatVideoPump: @unchecked Sendable {
                             guard let outPix else {
                                 throw FlatExportError.writerFailed("pixel buffer alloc")
                             }
-                            try copyRGBATexture(outTex, toBGRA: outPix)
+                            try copyRGBATexture(outTexSend, toBGRA: outPix)
                             pendingAppends.append((outPix, pts, tSec))
                             pump()
                         } catch {

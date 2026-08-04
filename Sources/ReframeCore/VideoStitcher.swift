@@ -1,6 +1,6 @@
 import Foundation
 import AVFoundation
-import CoreVideo
+@preconcurrency import CoreVideo
 @preconcurrency import Metal
 import CoreMedia
 
@@ -475,8 +475,8 @@ private final class VideoWritePump: @unchecked Sendable {
                 continue
             }
 
-            let fRetained = fPix
-            let rRetained = rPix
+            nonisolated(unsafe) let fRetained = fPix
+            nonisolated(unsafe) let rRetained = rPix
             frontPending = nil
             rearPending = nil
             inFlight += 1
@@ -496,6 +496,7 @@ private final class VideoWritePump: @unchecked Sendable {
                     let outTex = try engine.stitch(
                         front: frontTex, rear: rearTex, rollDeg: roll, pitchDeg: pitch
                     )
+                    nonisolated(unsafe) let outTexSend = outTex
                     guard let writeQueue else { return }
                     // Build a CPU pixel buffer on the metal queue (pool access must be on writer side).
                     writeQueue.async { [self] in
@@ -510,7 +511,7 @@ private final class VideoWritePump: @unchecked Sendable {
                             guard let outPix else {
                                 throw StitcherError.writerFailed("pixel buffer alloc")
                             }
-                            try VideoStitcher.copyTexture(outTex, to: outPix)
+                            try VideoStitcher.copyTexture(outTexSend, to: outPix)
                             pendingAppends.append((outPix, ft, tSec))
                             pump()
                         } catch {
