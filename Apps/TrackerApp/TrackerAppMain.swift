@@ -51,6 +51,9 @@ final class TrackerModel: ObservableObject {
     @Published var longEdge: Int = 1920
     @Published var useHEVC = true
     @Published var isBusy = false
+    /// When true, preview shows the raw equirectangular source (donut unwrap).
+    /// When false (default), preview shows the flat camera reframe used for tracking/export.
+    @Published var showEquirectSource = false
 
     private var reframeEngine: ReframeEngine?
     private var equirectTexture: MTLTexture?
@@ -129,13 +132,19 @@ final class TrackerModel: ObservableObject {
 
     func refreshPreview() throws {
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
+        if showEquirectSource {
+            // Raw 2:1 equirect unwrap (source verification). Texture is bgra8Unorm.
+            previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
+            return
+        }
         let out = try engine.reframe(
             equirect: equirect,
             outputWidth: framing.width,
             outputHeight: framing.height,
             pose: pose
         )
-        previewImage = nsImage(from: out)
+        // Reframe output is rgba8Unorm.
+        previewImage = nsImage(from: out, flipVertical: false, assumeBGRA: false)
     }
 
     func detect() {
@@ -301,18 +310,41 @@ final class TrackerModel: ObservableObject {
         try? refreshPreview()
     }
 
-    private func nsImage(from texture: MTLTexture) -> NSImage? {
-        guard let cg = try? SubjectTrackerBridge.cgImage(texture) else { return nil }
+    private func nsImage(
+        from texture: MTLTexture,
+        flipVertical: Bool = false,
+        assumeBGRA: Bool = false
+    ) -> NSImage? {
+        guard let cg = try? SubjectTrackerBridge.cgImage(
+            texture,
+            flipVertical: flipVertical,
+            assumeBGRA: assumeBGRA
+        ) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 }
 
 enum SubjectTrackerBridge {
-    static func cgImage(_ texture: MTLTexture) throws -> CGImage {
-        let pixels = TextureIO.readPixels(texture)
+    static func cgImage(
+        _ texture: MTLTexture,
+        flipVertical: Bool = false,
+        assumeBGRA: Bool = false
+    ) throws -> CGImage {
+        var pixels = TextureIO.readPixels(texture)
+        if flipVertical {
+            let stride = texture.width * 4
+            var flipped = [UInt8](repeating: 0, count: pixels.count)
+            for y in 0..<texture.height {
+                let src = y * stride
+                let dst = (texture.height - 1 - y) * stride
+                flipped.replaceSubrange(dst..<(dst + stride), with: pixels[src..<(src + stride)])
+            }
+            pixels = flipped
+        }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        // ReframeEngine writes rgba8Unorm — match that layout (not BGRA).
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let bitmapInfo: UInt32 = assumeBGRA
+            ? CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            : CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let image = CGImage(
                 width: texture.width,
@@ -424,6 +456,10 @@ struct TrackerRootView: View {
                 labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
                 labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
                 Toggle("Auto-zoom", isOn: $model.autoZoom)
+                Toggle("Show equirect (donut)", isOn: $model.showEquirectSource)
+                    .onChange(of: model.showEquirectSource) { _, _ in
+                        try? model.refreshPreview()
+                    }
                 Button("Apply Pose") { try? model.refreshPreview() }
 
                 Divider()

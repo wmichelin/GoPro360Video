@@ -43,7 +43,7 @@ public enum TextureIO {
         ) else {
             throw TextureIOError.loadFailed(URL(fileURLWithPath: "cgimage"))
         }
-        // Bitmap contexts are bottom-up; Metal textures are top-down.
+        // Bitmap contexts are bottom-up; Metal expects row 0 at the top.
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: 1, y: -1)
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
