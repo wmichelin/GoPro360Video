@@ -67,7 +67,15 @@ final class TrackerModel: ObservableObject {
     private var asset: AVURLAsset?
     private var imageGenerator: AVAssetImageGenerator?
     private var playbackTask: Task<Void, Never>?
+    /// Bumps on pause so in-flight background frames are discarded.
+    private var playbackGeneration = 0
     private let playbackFPS: Double = 30
+    /// Decode + Metal reframe off the main thread (play used to beachball the UI).
+    private let previewQueue = DispatchQueue(
+        label: "com.gopro360kit.tracker.preview",
+        qos: .userInitiated
+    )
+    private let playbackPreviewLongEdge = 1280
 
     var framing: OutputFraming {
         if useCustomFraming,
@@ -127,23 +135,34 @@ final class TrackerModel: ObservableObject {
         if currentTime >= duration - 0.02 {
             currentTime = 0
         }
+        playbackTask?.cancel()
+        playbackGeneration += 1
+        let generation = playbackGeneration
         isPlaying = true
         setGeneratorTolerance(playing: true)
-        playbackTask?.cancel()
+        let mediaStart = currentTime
+        let wallStart = Date()
         playbackTask = Task { [weak self] in
-            await self?.playbackLoop()
+            await self?.playbackLoop(
+                generation: generation,
+                mediaStart: mediaStart,
+                wallStart: wallStart
+            )
         }
     }
 
     func pause() {
-        guard isPlaying || playbackTask != nil else {
-            setGeneratorTolerance(playing: false)
-            return
-        }
+        let wasPlaying = isPlaying
+        playbackGeneration += 1
         isPlaying = false
         playbackTask?.cancel()
         playbackTask = nil
         setGeneratorTolerance(playing: false)
+        // Restore full-res scrub texture after low-res playback frames.
+        if wasPlaying {
+            let t = currentTime
+            Task { try? await self.refreshFrame(at: t) }
+        }
     }
 
     func scrub(to time: Double) {
@@ -151,7 +170,7 @@ final class TrackerModel: ObservableObject {
         currentTime = min(max(0, time), max(duration, 0))
         Task {
             do {
-                try await showFrame(at: currentTime)
+                try await refreshFrame(at: currentTime)
             } catch {
                 status = error.localizedDescription
             }
@@ -171,51 +190,107 @@ final class TrackerModel: ObservableObject {
         }
     }
 
-    private func playbackLoop() async {
-        let step = 1.0 / playbackFPS
+    private func playbackLoop(
+        generation: Int,
+        mediaStart: Double,
+        wallStart: Date
+    ) async {
+        let minFrame = 1.0 / playbackFPS
         while !Task.isCancelled {
-            guard isPlaying else { break }
-            let started = ContinuousClock.now
-            let next = currentTime + step
-            if next >= duration {
+            guard isPlaying, generation == playbackGeneration else { break }
+
+            let frameStarted = Date()
+            let mediaTime = mediaStart + Date().timeIntervalSince(wallStart)
+            if mediaTime >= duration {
                 currentTime = duration
-                do { try await showFrame(at: currentTime) } catch {
-                    status = error.localizedDescription
+                if !keyframes.isEmpty {
+                    pose = KeyframeSynthesis.pose(at: duration, in: keyframes)
                 }
-                pause()
+                isPlaying = false
+                playbackTask = nil
+                setGeneratorTolerance(playing: false)
+                try? await refreshFrame(at: duration)
                 break
             }
-            currentTime = next
-            do {
-                try await showFrame(at: currentTime)
-            } catch {
-                if !Task.isCancelled {
-                    status = error.localizedDescription
-                    pause()
-                }
-                break
+
+            let image = await renderPlaybackPreview(at: mediaTime)
+            guard !Task.isCancelled, isPlaying, generation == playbackGeneration else { break }
+
+            currentTime = mediaTime
+            if !keyframes.isEmpty {
+                pose = KeyframeSynthesis.pose(at: mediaTime, in: keyframes)
             }
-            let elapsed = ContinuousClock.now - started
-            let target = Duration.seconds(step)
-            if elapsed < target {
-                try? await Task.sleep(for: target - elapsed)
+            if let image {
+                previewImage = image
+            }
+
+            let spent = Date().timeIntervalSince(frameStarted)
+            if spent < minFrame {
+                try? await Task.sleep(for: .seconds(minFrame - spent))
             }
         }
     }
 
-    private func showFrame(at time: Double) async throws {
-        try await refreshFrame(at: time)
-        if !keyframes.isEmpty {
-            pose = KeyframeSynthesis.pose(at: time, in: keyframes)
-            try refreshPreview()
+    /// Heavy decode + reframe on `previewQueue` so the main thread stays responsive.
+    private func renderPlaybackPreview(at time: Double) async -> NSImage? {
+        guard let gen = imageGenerator, let engine = reframeEngine else { return nil }
+        let keys = keyframes
+        let basePose = pose
+        let unwrap = showSourceUnwrap
+        let playPose = keys.isEmpty ? basePose : KeyframeSynthesis.pose(at: time, in: keys)
+        let full = framing
+        let scale = min(1.0, Double(playbackPreviewLongEdge) / Double(max(full.width, full.height)))
+        let outW = max(16, (Int((Double(full.width) * scale).rounded()) / 2) * 2)
+        let outH = max(16, (Int((Double(full.height) * scale).rounded()) / 2) * 2)
+
+        nonisolated(unsafe) let generator = gen
+        nonisolated(unsafe) let reframe = engine
+
+        return await withCheckedContinuation { continuation in
+            previewQueue.async {
+                do {
+                    let cm = CMTime(seconds: time, preferredTimescale: 600)
+                    let cg = try generator.copyCGImage(at: cm, actualTime: nil)
+                    let equirect = try TextureIO.makeTexture(from: cg, device: reframe.device)
+                    let image: NSImage?
+                    if unwrap {
+                        image = SubjectTrackerBridge.nsImage(from: equirect, assumeBGRA: true)
+                    } else {
+                        let out = try reframe.reframe(
+                            equirect: equirect,
+                            outputWidth: outW,
+                            outputHeight: outH,
+                            pose: playPose
+                        )
+                        image = SubjectTrackerBridge.nsImage(from: out, assumeBGRA: false)
+                    }
+                    continuation.resume(returning: image)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
         }
     }
 
     func refreshFrame(at time: Double) async throws {
         guard let gen = imageGenerator, let engine = reframeEngine else { return }
-        let cm = CMTime(seconds: time, preferredTimescale: 600)
-        let cg = try gen.copyCGImage(at: cm, actualTime: nil)
+        // Still sync decode, but scrub/pause only — not a 30fps main-thread loop.
+        nonisolated(unsafe) let generator = gen
+        let cg: CGImage = try await withCheckedThrowingContinuation { continuation in
+            previewQueue.async {
+                do {
+                    let cm = CMTime(seconds: time, preferredTimescale: 600)
+                    let image = try generator.copyCGImage(at: cm, actualTime: nil)
+                    continuation.resume(returning: image)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
         equirectTexture = try TextureIO.makeTexture(from: cg, device: engine.device)
+        if !keyframes.isEmpty {
+            pose = KeyframeSynthesis.pose(at: time, in: keyframes)
+        }
         try refreshPreview()
     }
 
@@ -424,6 +499,13 @@ final class TrackerModel: ObservableObject {
 }
 
 enum SubjectTrackerBridge {
+    static func nsImage(from texture: MTLTexture, assumeBGRA: Bool) -> NSImage? {
+        guard let cg = try? cgImage(texture, flipVertical: false, assumeBGRA: assumeBGRA) else {
+            return nil
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
     static func cgImage(
         _ texture: MTLTexture,
         flipVertical: Bool = false,
