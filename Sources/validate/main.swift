@@ -12,6 +12,7 @@ struct Validate {
         failures += checkReferenceStitch()
         failures += checkGPMF()
         failures += checkKeyframes()
+        failures += await checkFlatExportSmoke()
         if failures == 0 {
             print("ALL CHECKS PASSED")
             exit(0)
@@ -155,6 +156,32 @@ struct Validate {
         f += check("keyframe synthesize", keys.count >= 2)
         f += check("fcpxml", xml.contains("1.11") && xml.contains("35.2") && xml.contains("keyframeAnimation"))
         return f
+    }
+
+    static func checkFlatExportSmoke() async -> Int {
+        let root = findRepoRoot()
+        let src = root.appendingPathComponent("output/GS010063_fixed.mov")
+        guard FileManager.default.fileExists(atPath: src.path) else {
+            print("SKIP  flat export smoke (no output/GS010063_fixed.mov)")
+            return 0
+        }
+        let out = root.appendingPathComponent("output/flat_smoke.mov")
+        let framing = OutputFraming.preset(.sixteenNine, longEdge: 1280)
+        let keys = [
+            CameraKeyframe(timeSeconds: 0, pose: .default),
+            CameraKeyframe(timeSeconds: 2, pose: CameraPose(panDeg: 30, tiltDeg: 0, fovDeg: 90))
+        ]
+        do {
+            try await FlatVideoExporter.export(
+                equirectURL: src,
+                outputURL: out,
+                keyframes: keys,
+                options: FlatExportOptions(framing: framing, useHEVC: true)
+            )
+            return check("flat export smoke", FileManager.default.fileExists(atPath: out.path))
+        } catch {
+            return check("flat export smoke", false, error.localizedDescription)
+        }
     }
 
     static func findRepoRoot() -> URL {
