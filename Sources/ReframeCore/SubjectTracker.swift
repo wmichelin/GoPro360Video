@@ -57,7 +57,7 @@ public enum SubjectTracker {
         seedBox: CGRect,
         reframeEngine: ReframeEngine,
         fovDeg: Float = 90,
-        onProgress: ((Double) -> Void)? = nil
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> [SubjectSample] {
         let asset = AVURLAsset(url: assetURL)
         let duration = try await asset.load(.duration)

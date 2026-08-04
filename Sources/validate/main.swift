@@ -7,6 +7,7 @@ struct Validate {
     static func main() async {
         var failures = 0
         failures += checkDimensions()
+        failures += checkFraming()
         failures += await checkSyntheticStitch()
         failures += checkReferenceStitch()
         failures += checkGPMF()
@@ -28,6 +29,21 @@ struct Validate {
             print("FAIL  \(name) \(detail)")
             return 1
         }
+    }
+
+    static func checkFraming() -> Int {
+        var f = 0
+        let p = OutputFraming.preset(.sixteenNine, longEdge: 1920)
+        f += check("framing 16:9", p.width == 1920 && p.height == 1080)
+        let threw: Bool
+        do {
+            _ = try OutputFraming.custom(width: 1921, height: 1080)
+            threw = false
+        } catch {
+            threw = true
+        }
+        f += check("framing rejects odd", threw)
+        return f
     }
 
     static func checkDimensions() -> Int {
