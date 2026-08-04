@@ -43,9 +43,9 @@ public enum TextureIO {
         ) else {
             throw TextureIOError.loadFailed(URL(fileURLWithPath: "cgimage"))
         }
-        // Bitmap contexts are bottom-up; Metal expects row 0 at the top.
-        ctx.translateBy(x: 0, y: CGFloat(height))
-        ctx.scaleBy(x: 1, y: -1)
+        // Draw upright into the bitmap. Combined with V-invert in Stitch.metal
+        // this matches MAX2sphere's bottom-up face sampling and AVFoundation
+        // CVPixelBuffer orientation (row 0 = top).
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -132,13 +132,20 @@ public enum TextureIO {
     }
 
     public static func writePNG(_ texture: MTLTexture, to url: URL) throws {
-        let pixels = readPixels(texture)
+        let bgra = readPixels(texture)
         let width = texture.width
         let height = texture.height
+        // Metal textures in this project are `.bgra8Unorm`. Convert to RGBA for PNG.
+        var rgba = [UInt8](repeating: 0, count: bgra.count)
+        for i in stride(from: 0, to: bgra.count, by: 4) {
+            rgba[i] = bgra[i + 2]
+            rgba[i + 1] = bgra[i + 1]
+            rgba[i + 2] = bgra[i]
+            rgba[i + 3] = bgra[i + 3]
+        }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        // Convert to RGBA if needed based on texture format
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
               let cgImage = CGImage(
                 width: width,
                 height: height,
