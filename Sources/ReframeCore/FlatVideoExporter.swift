@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 import CoreVideo
 import CoreMedia
-import Metal
+@preconcurrency import Metal
 
 public struct FlatExportOptions: Sendable {
     public var framing: OutputFraming
@@ -48,8 +48,6 @@ public enum FlatVideoExporter {
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         guard let videoTrack = videoTracks.first else { throw FlatExportError.noVideo }
         let duration = try await asset.load(.duration)
-        let fps = Double(try await videoTrack.load(.nominalFrameRate))
-        let frameRate = fps > 0 ? fps : 30
 
         let reader = try AVAssetReader(asset: asset)
         let videoOut = AVAssetReaderTrackOutput(

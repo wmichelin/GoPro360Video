@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreVideo
-import Metal
+@preconcurrency import Metal
 import CoreMedia
 
 public enum StitcherError: Error, LocalizedError {
