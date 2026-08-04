@@ -503,8 +503,8 @@ final class TrackerModel: ObservableObject {
 
     func panBy(dx: CGFloat, dy: CGFloat) {
         guard !isPlaying else { return }
-        // Grab-the-sphere: drag right moves the world right (camera yaws left).
-        pose.panDeg -= Float(dx) * pose.fovDeg / 400
+        // X: camera yaw follows drag. Y: grab-the-sphere (drag down looks down).
+        pose.panDeg += Float(dx) * pose.fovDeg / 400
         pose.tiltDeg += Float(dy) * pose.fovDeg / 400
         pose.tiltDeg = min(89, max(-89, pose.tiltDeg))
         try? refreshPreview()
