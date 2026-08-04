@@ -140,14 +140,14 @@ final class TrackerModel: ObservableObject {
         let generation = playbackGeneration
         isPlaying = true
         setGeneratorTolerance(playing: true)
-        let mediaStart = currentTime
-        let wallStart = Date()
+        // Downscale decode during play — full 5.6K frames are too slow for preview.
+        imageGenerator?.maximumSize = CGSize(
+            width: CGFloat(playbackPreviewLongEdge * 2),
+            height: CGFloat(playbackPreviewLongEdge)
+        )
+        let startTime = currentTime
         playbackTask = Task { [weak self] in
-            await self?.playbackLoop(
-                generation: generation,
-                mediaStart: mediaStart,
-                wallStart: wallStart
-            )
+            await self?.playbackLoop(generation: generation, startTime: startTime)
         }
     }
 
@@ -158,6 +158,7 @@ final class TrackerModel: ObservableObject {
         playbackTask?.cancel()
         playbackTask = nil
         setGeneratorTolerance(playing: false)
+        imageGenerator?.maximumSize = .zero
         // Restore full-res scrub texture after low-res playback frames.
         if wasPlaying {
             let t = currentTime
@@ -190,17 +191,18 @@ final class TrackerModel: ObservableObject {
         }
     }
 
-    private func playbackLoop(
-        generation: Int,
-        mediaStart: Double,
-        wallStart: Date
-    ) async {
-        let minFrame = 1.0 / playbackFPS
+    /// Step through media time in order (never wall-clock skip). Cap to real-time
+    /// when decode is fast; when slow, play as quickly as frames arrive.
+    private func playbackLoop(generation: Int, startTime: Double) async {
+        let step = 1.0 / playbackFPS
+        var mediaTime = startTime
+        let wallStart = Date()
+        var framesShown = 0
+
         while !Task.isCancelled {
             guard isPlaying, generation == playbackGeneration else { break }
 
-            let frameStarted = Date()
-            let mediaTime = mediaStart + Date().timeIntervalSince(wallStart)
+            mediaTime += step
             if mediaTime >= duration {
                 currentTime = duration
                 if !keyframes.isEmpty {
@@ -209,24 +211,40 @@ final class TrackerModel: ObservableObject {
                 isPlaying = false
                 playbackTask = nil
                 setGeneratorTolerance(playing: false)
+                imageGenerator?.maximumSize = .zero
                 try? await refreshFrame(at: duration)
                 break
             }
 
+            let frameStarted = Date()
             let image = await renderPlaybackPreview(at: mediaTime)
             guard !Task.isCancelled, isPlaying, generation == playbackGeneration else { break }
+
+            if image == nil {
+                // Don't race the timeline forward on decode failures.
+                status = "Preview frame failed — pausing"
+                pause()
+                break
+            }
 
             currentTime = mediaTime
             if !keyframes.isEmpty {
                 pose = KeyframeSynthesis.pose(at: mediaTime, in: keyframes)
             }
-            if let image {
-                previewImage = image
-            }
+            previewImage = image
+            framesShown += 1
 
-            let spent = Date().timeIntervalSince(frameStarted)
-            if spent < minFrame {
-                try? await Task.sleep(for: .seconds(minFrame - spent))
+            // Stay at or under real-time: sleep if we're ahead of the wall clock.
+            let idealWall = wallStart.addingTimeInterval(Double(framesShown) * step)
+            let delay = idealWall.timeIntervalSinceNow
+            if delay > 0.001 {
+                try? await Task.sleep(for: .seconds(delay))
+            } else {
+                // Yield so SwiftUI can paint even when decode is slow.
+                let spent = Date().timeIntervalSince(frameStarted)
+                if spent < 0.002 {
+                    try? await Task.sleep(for: .milliseconds(1))
+                }
             }
         }
     }
