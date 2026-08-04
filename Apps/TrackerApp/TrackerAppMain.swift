@@ -51,9 +51,8 @@ final class TrackerModel: ObservableObject {
     @Published var longEdge: Int = 1920
     @Published var useHEVC = true
     @Published var isBusy = false
-    /// When true, preview shows the raw equirectangular source (donut unwrap).
-    /// When false (default), preview shows the flat camera reframe used for tracking/export.
-    @Published var showEquirectSource = false
+    /// Optional: show what the flat export framing will look like (not the main 360 view).
+    @Published var previewFlatExport = false
 
     private var reframeEngine: ReframeEngine?
     private var equirectTexture: MTLTexture?
@@ -70,8 +69,12 @@ final class TrackerModel: ObservableObject {
         return OutputFraming.preset(aspectPreset, longEdge: longEdge)
     }
 
+    /// Main canvas is always the 2:1 equirect unwrap unless checking flat export.
     var previewAspect: CGFloat {
-        CGFloat(framing.width) / CGFloat(max(framing.height, 1))
+        if previewFlatExport {
+            return CGFloat(framing.width) / CGFloat(max(framing.height, 1))
+        }
+        return 2.0
     }
 
     func open() {
@@ -131,32 +134,33 @@ final class TrackerModel: ObservableObject {
     }
 
     func refreshPreview() throws {
-        guard let engine = reframeEngine, let equirect = equirectTexture else { return }
-        if showEquirectSource {
-            // Raw 2:1 equirect unwrap (source verification). Texture is bgra8Unorm.
-            previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
+        guard let equirect = equirectTexture else { return }
+        if previewFlatExport {
+            guard let engine = reframeEngine else { return }
+            let out = try engine.reframe(
+                equirect: equirect,
+                outputWidth: framing.width,
+                outputHeight: framing.height,
+                pose: pose
+            )
+            previewImage = nsImage(from: out, flipVertical: false, assumeBGRA: false)
             return
         }
-        let out = try engine.reframe(
-            equirect: equirect,
-            outputWidth: framing.width,
-            outputHeight: framing.height,
-            pose: pose
-        )
-        // Reframe output is rgba8Unorm.
-        previewImage = nsImage(from: out, flipVertical: false, assumeBGRA: false)
+        // Full 360 equirectangular unwrap (2:1) — this is the main working view.
+        previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
     }
 
     func detect() {
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
         do {
+            // Aim detection camera at current pose (or center) while viewing equirect.
             detections = try SubjectTracker.detectSubjects(
                 equirect: equirect,
                 reframeEngine: engine,
                 pose: pose,
                 perspectiveSize: .init(framing.width, framing.height)
             )
-            status = "Found \(detections.count) subject(s) — click preview or pick one"
+            status = "Found \(detections.count) subject(s) — click on the 360 unwrap"
             try refreshPreview()
         } catch {
             status = error.localizedDescription
@@ -164,13 +168,21 @@ final class TrackerModel: ObservableObject {
     }
 
     func clickPreview(normalizedSwiftUI: CGPoint) {
-        // SwiftUI top-left → Vision bottom-left
-        let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
-        let aspect = Float(framing.width) / Float(max(framing.height, 1))
-        let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
-        let box = CGRect(x: max(0, vision.x - 0.08), y: max(0, vision.y - 0.12), width: 0.16, height: 0.24)
-        let subject = DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1)
-        track(subject: subject, append: true)
+        if previewFlatExport {
+            // Click in flat export preview → map through camera into equirect.
+            let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
+            let aspect = Float(framing.width) / Float(max(framing.height, 1))
+            let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
+            let box = CGRect(x: max(0, vision.x - 0.08), y: max(0, vision.y - 0.12), width: 0.16, height: 0.24)
+            track(subject: DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1), append: true)
+            return
+        }
+        // Click directly on the equirect unwrap (u,v in [0,1], top-left origin in UI).
+        let uv = SIMD2<Float>(Float(normalizedSwiftUI.x), Float(normalizedSwiftUI.y))
+        pose = KeyframeSynthesis.pose(fromEquirectUV: uv, fovDeg: pose.fovDeg)
+        // Seed box in perspective space centered on subject after aiming camera there.
+        let box = CGRect(x: 0.42, y: 0.38, width: 0.16, height: 0.24)
+        track(subject: DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1), append: true)
     }
 
     func selectSubject(_ subject: DetectedSubject) {
