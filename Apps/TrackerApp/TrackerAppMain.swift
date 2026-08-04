@@ -34,7 +34,13 @@ final class TrackerAppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class TrackerModel: ObservableObject {
     @Published var status = "Open a stitched equirectangular .mov"
-    @Published var pose = CameraPose.default
+    @Published var pose = CameraPose(
+        panDeg: 0,
+        tiltDeg: 0,
+        rollDeg: 0,
+        fovDeg: 140,
+        projection: .stereographic
+    )
     @Published var keyframes: [CameraKeyframe] = []
     @Published var segments: [TrackSegment] = []
     @Published var detections: [DetectedSubject] = []
@@ -218,11 +224,15 @@ final class TrackerModel: ObservableObject {
                         self?.status = String(format: "Tracking… %.0f%%", p * 100)
                     }
                 }
-                let keys = KeyframeSynthesis.synthesize(
+                var keys = KeyframeSynthesis.synthesize(
                     track: track,
                     fovDeg: fov,
                     autoZoom: zoom
                 )
+                // Keep the working lens (fishbowl vs rectilinear) on exported keyframes.
+                for i in keys.indices {
+                    keys[i].pose.projection = self.pose.projection
+                }
                 let endTime = track.last?.timeSeconds ?? seedTime
                 let segment = TrackSegment(
                     startTime: seedTime,
@@ -459,15 +469,23 @@ struct TrackerRootView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Camera").font(.headline)
+                Picker("Lens", selection: $model.pose.projection) {
+                    Text("Fishbowl").tag(ReframeProjection.stereographic)
+                    Text("Straight lines").tag(ReframeProjection.rectilinear)
+                    Text("Panini").tag(ReframeProjection.panini)
+                }
+                .onChange(of: model.pose.projection) { _, _ in
+                    try? model.refreshPreview()
+                }
                 labeledSlider("Pan", value: $model.pose.panDeg, range: -180...180)
                 labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
-                labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
+                labeledSlider("FOV", value: $model.pose.fovDeg, range: 40...170)
                 Toggle("Auto-zoom", isOn: $model.autoZoom)
                 Toggle("Show source unwrap", isOn: $model.showSourceUnwrap)
                     .onChange(of: model.showSourceUnwrap) { _, _ in
                         try? model.refreshPreview()
                     }
-                Text("Drag to pan · click to track · aspect sets the frame")
+                Text("Drag to look · click to track · Fishbowl = spherical warp")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Apply Pose") { try? model.refreshPreview() }
@@ -576,6 +594,9 @@ struct TrackerRootView: View {
         VStack(alignment: .leading) {
             Text("\(title): \(value.wrappedValue, specifier: "%.1f")")
             Slider(value: value, in: range)
+                .onChange(of: value.wrappedValue) { _, _ in
+                    try? model.refreshPreview()
+                }
         }
     }
 }
