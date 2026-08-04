@@ -57,6 +57,7 @@ final class TrackerModel: ObservableObject {
     @Published var longEdge: Int = 1920
     @Published var useHEVC = true
     @Published var isBusy = false
+    @Published var isPlaying = false
     /// Optional: inspect the raw 2:1 equirect source. Default is framed camera view.
     @Published var showSourceUnwrap = false
 
@@ -65,6 +66,8 @@ final class TrackerModel: ObservableObject {
     private var device: MTLDevice?
     private var asset: AVURLAsset?
     private var imageGenerator: AVAssetImageGenerator?
+    private var playbackTask: Task<Void, Never>?
+    private let playbackFPS: Double = 30
 
     var framing: OutputFraming {
         if useCustomFraming,
@@ -81,6 +84,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func open() {
+        pause()
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -88,6 +92,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func load(url: URL) async {
+        pause()
         mediaURL = url
         status = "Loading…"
         segments = []
@@ -113,18 +118,96 @@ final class TrackerModel: ObservableObject {
         }
     }
 
+    func togglePlayback() {
+        if isPlaying { pause() } else { play() }
+    }
+
+    func play() {
+        guard mediaURL != nil, !isBusy, duration > 0 else { return }
+        if currentTime >= duration - 0.02 {
+            currentTime = 0
+        }
+        isPlaying = true
+        setGeneratorTolerance(playing: true)
+        playbackTask?.cancel()
+        playbackTask = Task { [weak self] in
+            await self?.playbackLoop()
+        }
+    }
+
+    func pause() {
+        guard isPlaying || playbackTask != nil else {
+            setGeneratorTolerance(playing: false)
+            return
+        }
+        isPlaying = false
+        playbackTask?.cancel()
+        playbackTask = nil
+        setGeneratorTolerance(playing: false)
+    }
+
     func scrub(to time: Double) {
+        pause()
         currentTime = min(max(0, time), max(duration, 0))
         Task {
             do {
-                try await refreshFrame(at: currentTime)
-                if !keyframes.isEmpty {
-                    pose = KeyframeSynthesis.pose(at: currentTime, in: keyframes)
-                    try refreshPreview()
-                }
+                try await showFrame(at: currentTime)
             } catch {
                 status = error.localizedDescription
             }
+        }
+    }
+
+    private func setGeneratorTolerance(playing: Bool) {
+        guard let gen = imageGenerator else { return }
+        if playing {
+            // Prefer keeping up over exact frame during playback.
+            let tol = CMTime(seconds: 1.0 / playbackFPS, preferredTimescale: 600)
+            gen.requestedTimeToleranceBefore = tol
+            gen.requestedTimeToleranceAfter = tol
+        } else {
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+        }
+    }
+
+    private func playbackLoop() async {
+        let step = 1.0 / playbackFPS
+        while !Task.isCancelled {
+            guard isPlaying else { break }
+            let started = ContinuousClock.now
+            let next = currentTime + step
+            if next >= duration {
+                currentTime = duration
+                do { try await showFrame(at: currentTime) } catch {
+                    status = error.localizedDescription
+                }
+                pause()
+                break
+            }
+            currentTime = next
+            do {
+                try await showFrame(at: currentTime)
+            } catch {
+                if !Task.isCancelled {
+                    status = error.localizedDescription
+                    pause()
+                }
+                break
+            }
+            let elapsed = ContinuousClock.now - started
+            let target = Duration.seconds(step)
+            if elapsed < target {
+                try? await Task.sleep(for: target - elapsed)
+            }
+        }
+    }
+
+    private func showFrame(at time: Double) async throws {
+        try await refreshFrame(at: time)
+        if !keyframes.isEmpty {
+            pose = KeyframeSynthesis.pose(at: time, in: keyframes)
+            try refreshPreview()
         }
     }
 
@@ -152,6 +235,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func detect() {
+        pause()
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
         do {
             detections = try SubjectTracker.detectSubjects(
@@ -186,6 +270,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func clearSegments() {
+        pause()
         segments = []
         keyframes = []
         status = "Cleared segments"
@@ -204,6 +289,7 @@ final class TrackerModel: ObservableObject {
 
     private func track(subject: DetectedSubject, append: Bool) {
         guard let url = mediaURL else { return }
+        pause()
         isBusy = true
         status = "Tracking…"
         let seedTime = currentTime
@@ -260,6 +346,7 @@ final class TrackerModel: ObservableObject {
 
     func exportFlat() {
         guard let url = mediaURL else { return }
+        pause()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "_flat.mov"
@@ -570,18 +657,30 @@ struct TrackerRootView: View {
     }
 
     private var timelineBar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { model.currentTime },
-                    set: { model.scrub(to: $0) }
-                ),
-                in: 0...max(model.duration, 0.001)
-            )
+        HStack(spacing: 12) {
+            Button {
+                model.togglePlayback()
+            } label: {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 18)
+            }
+            .keyboardShortcut(.space, modifiers: [])
             .disabled(model.mediaURL == nil || model.isBusy)
-            Text(String(format: "%.2f / %.2fs", model.currentTime, model.duration))
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+            .help(model.isPlaying ? "Pause (Space)" : "Play (Space)")
+
+            VStack(alignment: .leading, spacing: 4) {
+                Slider(
+                    value: Binding(
+                        get: { model.currentTime },
+                        set: { model.scrub(to: $0) }
+                    ),
+                    in: 0...max(model.duration, 0.001)
+                )
+                .disabled(model.mediaURL == nil || model.isBusy)
+                Text(String(format: "%.2f / %.2fs", model.currentTime, model.duration))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(8)
     }
