@@ -444,12 +444,14 @@ struct TrackerRootView: View {
                                     }
                                 }
                                 .onChanged { value in
-                                    if hypot(value.translation.width, value.translation.height) >= 4 {
-                                        model.panBy(
-                                            dx: value.translation.width / 40,
-                                            dy: value.translation.height / 40
-                                        )
-                                    }
+                                    // Pan only while checking flat export crop.
+                                    guard model.previewFlatExport,
+                                          hypot(value.translation.width, value.translation.height) >= 4
+                                    else { return }
+                                    model.panBy(
+                                        dx: value.translation.width / 40,
+                                        dy: value.translation.height / 40
+                                    )
                                 }
                         )
                 } else {
@@ -468,10 +470,17 @@ struct TrackerRootView: View {
                 labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
                 labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
                 Toggle("Auto-zoom", isOn: $model.autoZoom)
-                Toggle("Show equirect (donut)", isOn: $model.showEquirectSource)
-                    .onChange(of: model.showEquirectSource) { _, _ in
+                Toggle("Preview flat export", isOn: $model.previewFlatExport)
+                    .onChange(of: model.previewFlatExport) { _, _ in
                         try? model.refreshPreview()
                     }
+                Text(
+                    model.previewFlatExport
+                        ? "Showing rectangular export crop — turn off to see full 360 unwrap"
+                        : "Showing full 360 equirect unwrap — click a subject to track"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 Button("Apply Pose") { try? model.refreshPreview() }
 
                 Divider()
