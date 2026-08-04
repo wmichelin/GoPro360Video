@@ -136,6 +136,28 @@ final class KeyframeTests: XCTestCase {
         XCTAssertEqual(keys.first?.timeSeconds ?? -1, 0, accuracy: 0.01)
     }
 
+    func testSynthesisSingleSampleDoesNotTrap() {
+        let track = [SubjectSample(timeSeconds: 1.5, equirectUV: .init(0.4, 0.55))]
+        let keys = KeyframeSynthesis.synthesize(track: track)
+        XCTAssertEqual(keys.count, 1)
+        XCTAssertEqual(keys[0].timeSeconds, 1.5, accuracy: 1e-9)
+    }
+
+    func testSynthesisTwoSamplesEmitsEndpoints() {
+        let track = [
+            SubjectSample(timeSeconds: 0, equirectUV: .init(0.4, 0.5)),
+            SubjectSample(timeSeconds: 1, equirectUV: .init(0.6, 0.5)),
+        ]
+        let keys = KeyframeSynthesis.synthesize(track: track)
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertEqual(keys.first?.timeSeconds ?? -1, 0, accuracy: 1e-9)
+        XCTAssertEqual(keys.last?.timeSeconds ?? -1, 1, accuracy: 1e-9)
+    }
+
+    func testSynthesisEmptyTrack() {
+        XCTAssertTrue(KeyframeSynthesis.synthesize(track: []).isEmpty)
+    }
+
     func testFCPXMLContainsKeyframes() {
         let keys = [
             CameraKeyframe(timeSeconds: 0, pose: .init(panDeg: 0, tiltDeg: 0, fovDeg: 90)),

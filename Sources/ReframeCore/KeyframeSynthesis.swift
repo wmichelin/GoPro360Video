@@ -129,22 +129,25 @@ public enum KeyframeSynthesis {
             poses.append((sample.timeSeconds, current))
         }
 
-        // Emit keyframes at local extrema + max spacing
+        // Emit keyframes at local extrema + max spacing.
+        // Need ≥3 samples for an interior extremum; `1..<(count-1)` traps when count < 2.
         var keys: [CameraKeyframe] = []
         keys.append(CameraKeyframe(timeSeconds: poses[0].0, pose: poses[0].1))
         var lastKeyTime = poses[0].0
-        for i in 1..<(poses.count - 1) {
-            let prev = poses[i - 1].1.panDeg
-            let cur = poses[i].1.panDeg
-            let next = poses[i + 1].1.panDeg
-            let extremum = (cur - prev) * (next - cur) < 0
-            let spaced = poses[i].0 - lastKeyTime >= maxKeyframeInterval
-            if extremum || spaced {
-                keys.append(CameraKeyframe(timeSeconds: poses[i].0, pose: poses[i].1))
-                lastKeyTime = poses[i].0
+        if poses.count >= 3 {
+            for i in 1..<(poses.count - 1) {
+                let prev = poses[i - 1].1.panDeg
+                let cur = poses[i].1.panDeg
+                let next = poses[i + 1].1.panDeg
+                let extremum = (cur - prev) * (next - cur) < 0
+                let spaced = poses[i].0 - lastKeyTime >= maxKeyframeInterval
+                if extremum || spaced {
+                    keys.append(CameraKeyframe(timeSeconds: poses[i].0, pose: poses[i].1))
+                    lastKeyTime = poses[i].0
+                }
             }
         }
-        if let last = poses.last {
+        if poses.count > 1, let last = poses.last {
             keys.append(CameraKeyframe(timeSeconds: last.0, pose: last.1))
         }
         return keys
