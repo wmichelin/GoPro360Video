@@ -51,8 +51,8 @@ final class TrackerModel: ObservableObject {
     @Published var longEdge: Int = 1920
     @Published var useHEVC = true
     @Published var isBusy = false
-    /// Optional: show what the flat export framing will look like (not the main 360 view).
-    @Published var previewFlatExport = false
+    /// Optional: inspect the raw 2:1 equirect source. Default is framed camera view.
+    @Published var showSourceUnwrap = false
 
     private var reframeEngine: ReframeEngine?
     private var equirectTexture: MTLTexture?
@@ -69,12 +69,9 @@ final class TrackerModel: ObservableObject {
         return OutputFraming.preset(aspectPreset, longEdge: longEdge)
     }
 
-    /// Main canvas is always the 2:1 equirect unwrap unless checking flat export.
     var previewAspect: CGFloat {
-        if previewFlatExport {
-            return CGFloat(framing.width) / CGFloat(max(framing.height, 1))
-        }
-        return 2.0
+        if showSourceUnwrap { return 2.0 }
+        return CGFloat(framing.width) / CGFloat(max(framing.height, 1))
     }
 
     func open() {
@@ -134,33 +131,30 @@ final class TrackerModel: ObservableObject {
     }
 
     func refreshPreview() throws {
-        guard let equirect = equirectTexture else { return }
-        if previewFlatExport {
-            guard let engine = reframeEngine else { return }
-            let out = try engine.reframe(
-                equirect: equirect,
-                outputWidth: framing.width,
-                outputHeight: framing.height,
-                pose: pose
-            )
-            previewImage = nsImage(from: out, flipVertical: false, assumeBGRA: false)
+        guard let engine = reframeEngine, let equirect = equirectTexture else { return }
+        if showSourceUnwrap {
+            previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
             return
         }
-        // Full 360 equirectangular unwrap (2:1) — this is the main working view.
-        previewImage = nsImage(from: equirect, flipVertical: false, assumeBGRA: true)
+        let out = try engine.reframe(
+            equirect: equirect,
+            outputWidth: framing.width,
+            outputHeight: framing.height,
+            pose: pose
+        )
+        previewImage = nsImage(from: out, flipVertical: false, assumeBGRA: false)
     }
 
     func detect() {
         guard let engine = reframeEngine, let equirect = equirectTexture else { return }
         do {
-            // Aim detection camera at current pose (or center) while viewing equirect.
             detections = try SubjectTracker.detectSubjects(
                 equirect: equirect,
                 reframeEngine: engine,
                 pose: pose,
                 perspectiveSize: .init(framing.width, framing.height)
             )
-            status = "Found \(detections.count) subject(s) — click on the 360 unwrap"
+            status = "Found \(detections.count) subject(s) — click one in the view"
             try refreshPreview()
         } catch {
             status = error.localizedDescription
@@ -168,20 +162,16 @@ final class TrackerModel: ObservableObject {
     }
 
     func clickPreview(normalizedSwiftUI: CGPoint) {
-        if previewFlatExport {
-            // Click in flat export preview → map through camera into equirect.
-            let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
-            let aspect = Float(framing.width) / Float(max(framing.height, 1))
-            let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
-            let box = CGRect(x: max(0, vision.x - 0.08), y: max(0, vision.y - 0.12), width: 0.16, height: 0.24)
-            track(subject: DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1), append: true)
-            return
-        }
-        // Click directly on the equirect unwrap (u,v in [0,1], top-left origin in UI).
-        let uv = SIMD2<Float>(Float(normalizedSwiftUI.x), Float(normalizedSwiftUI.y))
-        pose = KeyframeSynthesis.pose(fromEquirectUV: uv, fovDeg: pose.fovDeg)
-        // Seed box in perspective space centered on subject after aiming camera there.
-        let box = CGRect(x: 0.42, y: 0.38, width: 0.16, height: 0.24)
+        // Framed camera view: UI top-left → Vision bottom-left → equirect UV.
+        let vision = CGPoint(x: normalizedSwiftUI.x, y: 1 - normalizedSwiftUI.y)
+        let aspect = Float(framing.width) / Float(max(framing.height, 1))
+        let uv = SubjectTracker.perspectivePointToEquirectUV(vision, pose: pose, aspect: aspect)
+        let box = CGRect(
+            x: max(0, vision.x - 0.08),
+            y: max(0, vision.y - 0.12),
+            width: 0.16,
+            height: 0.24
+        )
         track(subject: DetectedSubject(equirectUV: uv, normalizedBox: box, confidence: 1), append: true)
     }
 
@@ -316,9 +306,9 @@ final class TrackerModel: ObservableObject {
     }
 
     func panBy(dx: CGFloat, dy: CGFloat) {
-        pose.panDeg += Float(dx) * pose.fovDeg / 800
-        pose.tiltDeg -= Float(dy) * pose.fovDeg / 800
-        pose.tiltDeg = min(90, max(-90, pose.tiltDeg))
+        pose.panDeg += Float(dx) * pose.fovDeg / 400
+        pose.tiltDeg -= Float(dy) * pose.fovDeg / 400
+        pose.tiltDeg = min(89, max(-89, pose.tiltDeg))
         try? refreshPreview()
     }
 
@@ -379,6 +369,7 @@ enum SubjectTrackerBridge {
 
 struct TrackerRootView: View {
     @StateObject private var model = TrackerModel()
+    @State private var lastDragTranslation: CGSize = .zero
 
     var body: some View {
         VStack(spacing: 0) {
@@ -427,6 +418,15 @@ struct TrackerRootView: View {
                         .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
                         .gesture(
                             DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    guard !model.showSourceUnwrap else { return }
+                                    let dx = value.translation.width - lastDragTranslation.width
+                                    let dy = value.translation.height - lastDragTranslation.height
+                                    lastDragTranslation = value.translation
+                                    if hypot(value.translation.width, value.translation.height) >= 4 {
+                                        model.panBy(dx: dx, dy: dy)
+                                    }
+                                }
                                 .onEnded { value in
                                     let size = geo.size
                                     let aspect = model.previewAspect
@@ -438,20 +438,13 @@ struct TrackerRootView: View {
                                     )
                                     let lx = (value.location.x - origin.x) / imgW
                                     let ly = (value.location.y - origin.y) / imgH
-                                    guard lx >= 0, lx <= 1, ly >= 0, ly <= 1 else { return }
-                                    if hypot(value.translation.width, value.translation.height) < 4 {
-                                        model.clickPreview(normalizedSwiftUI: CGPoint(x: lx, y: ly))
-                                    }
-                                }
-                                .onChanged { value in
-                                    // Pan only while checking flat export crop.
-                                    guard model.previewFlatExport,
-                                          hypot(value.translation.width, value.translation.height) >= 4
-                                    else { return }
-                                    model.panBy(
-                                        dx: value.translation.width / 40,
-                                        dy: value.translation.height / 40
-                                    )
+                                    let wasClick = hypot(
+                                        value.translation.width,
+                                        value.translation.height
+                                    ) < 4
+                                    lastDragTranslation = .zero
+                                    guard wasClick, lx >= 0, lx <= 1, ly >= 0, ly <= 1 else { return }
+                                    model.clickPreview(normalizedSwiftUI: CGPoint(x: lx, y: ly))
                                 }
                         )
                 } else {
@@ -470,17 +463,13 @@ struct TrackerRootView: View {
                 labeledSlider("Tilt", value: $model.pose.tiltDeg, range: -90...90)
                 labeledSlider("FOV", value: $model.pose.fovDeg, range: 20...160)
                 Toggle("Auto-zoom", isOn: $model.autoZoom)
-                Toggle("Preview flat export", isOn: $model.previewFlatExport)
-                    .onChange(of: model.previewFlatExport) { _, _ in
+                Toggle("Show source unwrap", isOn: $model.showSourceUnwrap)
+                    .onChange(of: model.showSourceUnwrap) { _, _ in
                         try? model.refreshPreview()
                     }
-                Text(
-                    model.previewFlatExport
-                        ? "Showing rectangular export crop — turn off to see full 360 unwrap"
-                        : "Showing full 360 equirect unwrap — click a subject to track"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Text("Drag to pan · click to track · aspect sets the frame")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button("Apply Pose") { try? model.refreshPreview() }
 
                 Divider()
