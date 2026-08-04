@@ -244,7 +244,7 @@ final class TrackerModel: ObservableObject {
         let outH = max(16, (Int((Double(full.height) * scale).rounded()) / 2) * 2)
 
         nonisolated(unsafe) let generator = gen
-        nonisolated(unsafe) let reframe = engine
+        let reframe = engine
 
         return await withCheckedContinuation { continuation in
             previewQueue.async {
