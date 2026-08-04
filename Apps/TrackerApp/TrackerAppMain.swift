@@ -58,6 +58,7 @@ final class TrackerModel: ObservableObject {
     @Published var useHEVC = true
     @Published var isBusy = false
     @Published var isPlaying = false
+    @Published var isBuffering = false
     /// Optional: inspect the raw 2:1 equirect source. Default is framed camera view.
     @Published var showSourceUnwrap = false
 
@@ -76,6 +77,9 @@ final class TrackerModel: ObservableObject {
         qos: .userInitiated
     )
     private let playbackPreviewLongEdge = 1280
+    /// Pre-rendered playhead frames (index = frame number at `playbackFPS`).
+    private var playbackCache: [NSImage] = []
+    private var playbackCacheFingerprint: String = ""
 
     var framing: OutputFraming {
         if useCustomFraming,
@@ -101,6 +105,7 @@ final class TrackerModel: ObservableObject {
 
     func load(url: URL) async {
         pause()
+        invalidatePlaybackCache()
         mediaURL = url
         status = "Loading…"
         segments = []
@@ -127,7 +132,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func togglePlayback() {
-        if isPlaying { pause() } else { play() }
+        if isPlaying || isBuffering { pause() } else { play() }
     }
 
     func play() {
@@ -138,23 +143,20 @@ final class TrackerModel: ObservableObject {
         playbackTask?.cancel()
         playbackGeneration += 1
         let generation = playbackGeneration
-        isPlaying = true
-        setGeneratorTolerance(playing: true)
-        // Downscale decode during play — full 5.6K frames are too slow for preview.
-        imageGenerator?.maximumSize = CGSize(
-            width: CGFloat(playbackPreviewLongEdge * 2),
-            height: CGFloat(playbackPreviewLongEdge)
-        )
         let startTime = currentTime
         playbackTask = Task { [weak self] in
-            await self?.playbackLoop(generation: generation, startTime: startTime)
+            guard let self else { return }
+            let ready = await self.ensurePlaybackCache(generation: generation)
+            guard ready, generation == self.playbackGeneration else { return }
+            await self.playbackLoopFromCache(generation: generation, startTime: startTime)
         }
     }
 
     func pause() {
-        let wasPlaying = isPlaying
+        let wasPlaying = isPlaying || isBuffering
         playbackGeneration += 1
         isPlaying = false
+        isBuffering = false
         playbackTask?.cancel()
         playbackTask = nil
         setGeneratorTolerance(playing: false)
@@ -181,10 +183,135 @@ final class TrackerModel: ObservableObject {
         }
     }
 
+    private func invalidatePlaybackCache() {
+        playbackCache = []
+        playbackCacheFingerprint = ""
+    }
+
+    /// Call when lens / aspect / unwrap changes so the next Play rebuilds its buffer.
+    func invalidatePlaybackCacheForSettings() {
+        invalidatePlaybackCache()
+    }
+
+    private func playbackFingerprint() -> String {
+        let f = framing
+        var parts: [String] = [
+            String(duration),
+            showSourceUnwrap ? "1" : "0",
+            "\(f.width)x\(f.height)",
+            "\(pose.projection.rawValue)",
+            String(playbackPreviewLongEdge),
+        ]
+        if keyframes.isEmpty {
+            parts.append(String(format: "p%.2f_t%.2f_r%.2f_f%.1f", pose.panDeg, pose.tiltDeg, pose.rollDeg, pose.fovDeg))
+        } else {
+            parts.append("k\(keyframes.count)")
+            for kf in keyframes {
+                parts.append(String(
+                    format: "%.3f:%.2f:%.2f:%.2f:%.1f:%d",
+                    kf.timeSeconds, kf.pose.panDeg, kf.pose.tiltDeg, kf.pose.rollDeg, kf.pose.fovDeg,
+                    kf.pose.projection.rawValue
+                ))
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    /// Build (or reuse) a full-clip preview cache, then play is just blitting frames.
+    @discardableResult
+    private func ensurePlaybackCache(generation: Int) async -> Bool {
+        let fingerprint = playbackFingerprint()
+        if fingerprint == playbackCacheFingerprint, !playbackCache.isEmpty {
+            return true
+        }
+
+        guard let gen = imageGenerator, let engine = reframeEngine else { return false }
+        isBuffering = true
+        status = "Buffering preview…"
+        setGeneratorTolerance(playing: true)
+        imageGenerator?.maximumSize = CGSize(
+            width: CGFloat(playbackPreviewLongEdge * 2),
+            height: CGFloat(playbackPreviewLongEdge)
+        )
+
+        let frameCount = max(1, Int(ceil(duration * playbackFPS)))
+        let keys = keyframes
+        let basePose = pose
+        let unwrap = showSourceUnwrap
+        let full = framing
+        let scale = min(1.0, Double(playbackPreviewLongEdge) / Double(max(full.width, full.height)))
+        let outW = max(16, (Int((Double(full.width) * scale).rounded()) / 2) * 2)
+        let outH = max(16, (Int((Double(full.height) * scale).rounded()) / 2) * 2)
+        let step = 1.0 / playbackFPS
+
+        nonisolated(unsafe) let generator = gen
+        let reframe = engine
+
+        var frames: [NSImage] = []
+        frames.reserveCapacity(frameCount)
+
+        for i in 0..<frameCount {
+            if Task.isCancelled || generation != playbackGeneration {
+                isBuffering = false
+                imageGenerator?.maximumSize = .zero
+                setGeneratorTolerance(playing: false)
+                return false
+            }
+            let t = min(Double(i) * step, max(duration - 1e-3, 0))
+            let playPose = keys.isEmpty ? basePose : KeyframeSynthesis.pose(at: t, in: keys)
+
+            let image: NSImage? = await withCheckedContinuation { continuation in
+                previewQueue.async {
+                    do {
+                        let cm = CMTime(seconds: t, preferredTimescale: 600)
+                        let cg = try generator.copyCGImage(at: cm, actualTime: nil)
+                        let equirect = try TextureIO.makeTexture(from: cg, device: reframe.device)
+                        if unwrap {
+                            continuation.resume(returning: SubjectTrackerBridge.nsImage(from: equirect, assumeBGRA: true))
+                        } else {
+                            let out = try reframe.reframe(
+                                equirect: equirect,
+                                outputWidth: outW,
+                                outputHeight: outH,
+                                pose: playPose
+                            )
+                            continuation.resume(returning: SubjectTrackerBridge.nsImage(from: out, assumeBGRA: false))
+                        }
+                    } catch {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+
+            guard let image else {
+                status = "Buffering failed"
+                isBuffering = false
+                imageGenerator?.maximumSize = .zero
+                setGeneratorTolerance(playing: false)
+                return false
+            }
+            frames.append(image)
+            if i % 3 == 0 || i + 1 == frameCount {
+                status = String(format: "Buffering preview… %.0f%%", Double(i + 1) / Double(frameCount) * 100)
+            }
+        }
+
+        guard generation == playbackGeneration else {
+            isBuffering = false
+            return false
+        }
+        playbackCache = frames
+        playbackCacheFingerprint = fingerprint
+        isBuffering = false
+        status = mediaURL?.lastPathComponent ?? "Ready"
+        imageGenerator?.maximumSize = .zero
+        setGeneratorTolerance(playing: false)
+        return true
+    }
+
     private func setGeneratorTolerance(playing: Bool) {
         guard let gen = imageGenerator else { return }
         if playing {
-            // Prefer keeping up over exact frame during playback.
             let tol = CMTime(seconds: 1.0 / playbackFPS, preferredTimescale: 600)
             gen.requestedTimeToleranceBefore = tol
             gen.requestedTimeToleranceAfter = tol
@@ -194,24 +321,22 @@ final class TrackerModel: ObservableObject {
         }
     }
 
-    /// Step through media time in order (never wall-clock skip). Cap to real-time
-    /// when decode is fast; when slow, play as quickly as frames arrive.
-    private func playbackLoop(generation: Int, startTime: Double) async {
+    /// Real-time playback from the preloaded cache (no decode on the hot path).
+    private func playbackLoopFromCache(generation: Int, startTime: Double) async {
+        guard !playbackCache.isEmpty else { return }
+        isPlaying = true
         let step = 1.0 / playbackFPS
-        var mediaTime = startTime
+        var index = max(0, Int((startTime / step).rounded(.down)))
+        if index >= playbackCache.count { index = 0 }
         let wallStart = Date()
         var framesShown = 0
 
         while !Task.isCancelled {
             guard isPlaying, generation == playbackGeneration else { break }
-
-            mediaTime += step
-            if mediaTime >= duration {
+            if index >= playbackCache.count {
                 currentTime = duration
                 isPlaying = false
                 playbackTask = nil
-                setGeneratorTolerance(playing: false)
-                imageGenerator?.maximumSize = .zero
                 if !keyframes.isEmpty {
                     pose = KeyframeSynthesis.pose(at: duration, in: keyframes)
                 }
@@ -219,75 +344,18 @@ final class TrackerModel: ObservableObject {
                 break
             }
 
-            let frameStarted = Date()
-            let image = await renderPlaybackPreview(at: mediaTime)
-            guard !Task.isCancelled, isPlaying, generation == playbackGeneration else { break }
-
-            if image == nil {
-                // Don't race the timeline forward on decode failures.
-                status = "Preview frame failed — pausing"
-                pause()
-                break
-            }
-
-            // Do NOT assign `pose` here — that fires slider onChange → refreshPreview()
-            // on the stale scrub equirect and flickers back to the seed frame.
+            let mediaTime = min(Double(index) * step, duration)
             currentTime = mediaTime
-            previewImage = image
+            previewImage = playbackCache[index]
+            index += 1
             framesShown += 1
 
-            // Stay at or under real-time: sleep if we're ahead of the wall clock.
             let idealWall = wallStart.addingTimeInterval(Double(framesShown) * step)
             let delay = idealWall.timeIntervalSinceNow
-            if delay > 0.001 {
+            if delay > 0.0005 {
                 try? await Task.sleep(for: .seconds(delay))
             } else {
-                // Yield so SwiftUI can paint even when decode is slow.
-                let spent = Date().timeIntervalSince(frameStarted)
-                if spent < 0.002 {
-                    try? await Task.sleep(for: .milliseconds(1))
-                }
-            }
-        }
-    }
-
-    /// Heavy decode + reframe on `previewQueue` so the main thread stays responsive.
-    private func renderPlaybackPreview(at time: Double) async -> NSImage? {
-        guard let gen = imageGenerator, let engine = reframeEngine else { return nil }
-        let keys = keyframes
-        let basePose = pose
-        let unwrap = showSourceUnwrap
-        let playPose = keys.isEmpty ? basePose : KeyframeSynthesis.pose(at: time, in: keys)
-        let full = framing
-        let scale = min(1.0, Double(playbackPreviewLongEdge) / Double(max(full.width, full.height)))
-        let outW = max(16, (Int((Double(full.width) * scale).rounded()) / 2) * 2)
-        let outH = max(16, (Int((Double(full.height) * scale).rounded()) / 2) * 2)
-
-        nonisolated(unsafe) let generator = gen
-        let reframe = engine
-
-        return await withCheckedContinuation { continuation in
-            previewQueue.async {
-                do {
-                    let cm = CMTime(seconds: time, preferredTimescale: 600)
-                    let cg = try generator.copyCGImage(at: cm, actualTime: nil)
-                    let equirect = try TextureIO.makeTexture(from: cg, device: reframe.device)
-                    let image: NSImage?
-                    if unwrap {
-                        image = SubjectTrackerBridge.nsImage(from: equirect, assumeBGRA: true)
-                    } else {
-                        let out = try reframe.reframe(
-                            equirect: equirect,
-                            outputWidth: outW,
-                            outputHeight: outH,
-                            pose: playPose
-                        )
-                        image = SubjectTrackerBridge.nsImage(from: out, assumeBGRA: false)
-                    }
-                    continuation.resume(returning: image)
-                } catch {
-                    continuation.resume(returning: nil)
-                }
+                await Task.yield()
             }
         }
     }
@@ -370,6 +438,7 @@ final class TrackerModel: ObservableObject {
 
     func clearSegments() {
         pause()
+        invalidatePlaybackCache()
         segments = []
         keyframes = []
         status = "Cleared segments"
@@ -380,6 +449,7 @@ final class TrackerModel: ObservableObject {
             segments: segments,
             easeSeconds: easeSeconds
         )
+        invalidatePlaybackCache()
         if !keyframes.isEmpty {
             pose = KeyframeSynthesis.pose(at: currentTime, in: keyframes)
             try? refreshPreview()
@@ -433,6 +503,9 @@ final class TrackerModel: ObservableObject {
                     self.recomputeMerged()
                     self.isBusy = false
                     self.status = "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
+                    // Warm the play cache so Play is smooth after tracking.
+                    let gen = self.playbackGeneration
+                    Task { _ = await self.ensurePlaybackCache(generation: gen) }
                 }
             } catch {
                 await MainActor.run {
@@ -670,6 +743,7 @@ struct TrackerRootView: View {
                     Text("Panini").tag(ReframeProjection.panini)
                 }
                 .onChange(of: model.pose.projection) { _, _ in
+                    model.invalidatePlaybackCacheForSettings()
                     try? model.refreshPreview()
                 }
                 labeledSlider("Pan", value: $model.pose.panDeg, range: -180...180)
@@ -678,6 +752,7 @@ struct TrackerRootView: View {
                 Toggle("Auto-zoom", isOn: $model.autoZoom)
                 Toggle("Show source unwrap", isOn: $model.showSourceUnwrap)
                     .onChange(of: model.showSourceUnwrap) { _, _ in
+                        model.invalidatePlaybackCacheForSettings()
                         try? model.refreshPreview()
                     }
                 Text("Drag to look · click to track · Fishbowl = spherical warp")
@@ -694,21 +769,27 @@ struct TrackerRootView: View {
                 }
                 .disabled(model.useCustomFraming)
                 .onChange(of: model.aspectPreset) { _, _ in
+                    model.invalidatePlaybackCacheForSettings()
                     try? model.refreshPreview()
                 }
                 Toggle("Custom size", isOn: $model.useCustomFraming)
                     .onChange(of: model.useCustomFraming) { _, _ in
+                        model.invalidatePlaybackCacheForSettings()
                         try? model.refreshPreview()
                     }
                 if model.useCustomFraming {
                     HStack {
                         TextField("W", text: $model.customWidth)
                         TextField("H", text: $model.customHeight)
-                        Button("Apply") { try? model.refreshPreview() }
+                        Button("Apply") {
+                            model.invalidatePlaybackCacheForSettings()
+                            try? model.refreshPreview()
+                        }
                     }
                 } else {
                     Stepper("Long edge: \(model.longEdge)", value: $model.longEdge, in: 640...3840, step: 160)
                         .onChange(of: model.longEdge) { _, _ in
+                            model.invalidatePlaybackCacheForSettings()
                             try? model.refreshPreview()
                         }
                 }
@@ -769,12 +850,18 @@ struct TrackerRootView: View {
             Button {
                 model.togglePlayback()
             } label: {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: model.isPlaying
+                      ? "pause.fill"
+                      : (model.isBuffering ? "hourglass" : "play.fill"))
                     .frame(width: 18)
             }
             .keyboardShortcut(.space, modifiers: [])
             .disabled(model.mediaURL == nil || model.isBusy)
-            .help(model.isPlaying ? "Pause (Space)" : "Play (Space)")
+            .help(
+                model.isPlaying ? "Pause (Space)"
+                    : model.isBuffering ? "Buffering… (Space to cancel)"
+                    : "Play (Space) — buffers once, then plays smoothly"
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Slider(
