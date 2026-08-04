@@ -69,11 +69,12 @@ public enum KeyframeSynthesis {
         targetBoxFraction: Float = 0.35,
         minFovDeg: Float = 35,
         maxFovDeg: Float = 120,
-        deadZoneFraction: Float = 0.02,
-        smoothTime: Float = 0.35,
-        maxKeyframeInterval: Double = 1.0
+        deadZoneFraction: Float = 0.04,
+        smoothTime: Float = 0.85,
+        maxKeyframeInterval: Double = 0.75
     ) -> [CameraKeyframe] {
         guard !track.isEmpty else { return [] }
+        let track = smoothUV(track)
 
         var poses: [(Double, CameraPose)] = []
         var current = pose(fromEquirectUV: track[0].equirectUV, fovDeg: fovDeg)
@@ -151,6 +152,30 @@ public enum KeyframeSynthesis {
             keys.append(CameraKeyframe(timeSeconds: last.0, pose: last.1))
         }
         return keys
+    }
+
+    /// EMA on equirect UV / box size to kill Vision jitter before camera follow.
+    private static func smoothUV(_ track: [SubjectSample], tauSeconds: Double = 0.28) -> [SubjectSample] {
+        guard let first = track.first else { return [] }
+        var out: [SubjectSample] = [first]
+        var u = first.equirectUV
+        var box = first.boxSize
+        var prevT = first.timeSeconds
+        for s in track.dropFirst() {
+            let dt = max(s.timeSeconds - prevT, 1e-4)
+            prevT = s.timeSeconds
+            let a = Float(1 - exp(-dt / max(tauSeconds, 1e-3)))
+            var su = s.equirectUV.x
+            if su - u.x > 0.5 { su -= 1 }
+            if u.x - su > 0.5 { su += 1 }
+            u.x += a * (su - u.x)
+            u.y += a * (s.equirectUV.y - u.y)
+            if u.x < 0 { u.x += 1 }
+            if u.x >= 1 { u.x -= 1 }
+            box += a * (s.boxSize - box)
+            out.append(SubjectSample(timeSeconds: s.timeSeconds, equirectUV: u, boxSize: box))
+        }
+        return out
     }
 
     private static func shortestAngleDelta(from: Float, to: Float) -> Float {

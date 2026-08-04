@@ -469,6 +469,10 @@ final class TrackerModel: ObservableObject {
     /// Box to draw while scrubbing/playing after a track (Vision→UI), if subject is in frame.
     func overlayTrackBoxUI(at time: Double) -> CGRect? {
         guard !trackOverlaySamples.isEmpty else { return nil }
+        // Past the last sample ⇒ subject was lost — hide the box.
+        if let last = trackOverlaySamples.map(\.timeSeconds).max(), time > last + 1.0 / 30.0 {
+            return nil
+        }
         let sorted = trackOverlaySamples.sorted { $0.timeSeconds < $1.timeSeconds }
         guard let first = sorted.first, let last = sorted.last else { return nil }
         let sample: SubjectSample
@@ -485,9 +489,15 @@ final class TrackerModel: ObservableObject {
             sample = sorted[lo]
         }
         let aspect = Float(framing.width) / Float(max(framing.height, 1))
-        let playPose = keyframes.isEmpty ? pose : KeyframeSynthesis.pose(at: time, in: keyframes)
+        // Match whatever the preview is showing: live pose while scrubbing, keyframe pose while playing.
+        let drawPose: CameraPose
+        if isPlaying, !keyframes.isEmpty {
+            drawPose = KeyframeSynthesis.pose(at: time, in: keyframes)
+        } else {
+            drawPose = pose
+        }
         guard let visionPt = SubjectTracker.equirectUVToPerspectivePoint(
-            sample.equirectUV, pose: playPose, aspect: aspect
+            sample.equirectUV, pose: drawPose, aspect: aspect
         ) else { return nil }
         let w = CGFloat(max(sample.boxSize.x, 0.04))
         let h = CGFloat(max(sample.boxSize.y, 0.04))
@@ -531,7 +541,7 @@ final class TrackerModel: ObservableObject {
         status = "Tracking…"
         let seedTime = currentTime
         let zoom = autoZoom
-        let fov = pose.fovDeg
+        let viewPose = pose
         Task {
             do {
                 let engine = try ReframeEngine()
@@ -541,7 +551,7 @@ final class TrackerModel: ObservableObject {
                     seedEquirectUV: subject.equirectUV,
                     seedBox: subject.normalizedBox,
                     reframeEngine: engine,
-                    fovDeg: fov
+                    viewPose: viewPose
                 ) { [weak self] p in
                     Task { @MainActor in
                         self?.status = String(format: "Tracking… %.0f%%", p * 100)
@@ -549,12 +559,12 @@ final class TrackerModel: ObservableObject {
                 }
                 var keys = KeyframeSynthesis.synthesize(
                     track: track,
-                    fovDeg: fov,
+                    fovDeg: viewPose.fovDeg,
                     autoZoom: zoom
                 )
                 // Keep the working lens (fishbowl vs rectilinear) on exported keyframes.
                 for i in keys.indices {
-                    keys[i].pose.projection = self.pose.projection
+                    keys[i].pose.projection = viewPose.projection
                 }
                 let endTime = track.last?.timeSeconds ?? seedTime
                 let segment = TrackSegment(
@@ -571,9 +581,18 @@ final class TrackerModel: ObservableObject {
                     self.trackOverlaySamples = track
                     self.seedBoxUI = nil
                     self.recomputeMerged()
+                    // Snap look-at to the subject at the seed time, then refresh so the
+                    // green box (projected with the same lens) sits on the object.
+                    if let first = keys.first {
+                        self.pose = first.pose
+                        self.currentTime = seedTime
+                        Task { try? await self.refreshFrame(at: seedTime) }
+                    }
                     self.isBusy = false
-                    self.status = "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
-                    // Warm the play cache so Play is smooth after tracking.
+                    let lostEarly = endTime < (self.duration - 0.15)
+                    self.status = lostEarly
+                        ? String(format: "Segment %d: tracked to %.1fs (lost subject)", self.segments.count, endTime)
+                        : "Segment \(self.segments.count): \(track.count) samples → \(keys.count) keys"
                     let gen = self.playbackGeneration
                     Task { _ = await self.ensurePlaybackCache(generation: gen) }
                 }
