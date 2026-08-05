@@ -26,11 +26,19 @@ public struct SubjectSample: Sendable, Equatable {
 }
 
 public enum KeyframeSynthesis {
-    /// Convert equirect UV to pan/tilt degrees (yaw/pitch).
+    /// Convert equirect UV to a camera pose that **looks at** that direction (image center).
+    ///
+    /// Must match `Reframe.metal` / `SubjectTracker.rotateYPR`: look direction is
+    /// `(sin(pan)·cos(tilt), -sin(tilt), cos(pan)·cos(tilt))`, so `tilt = -lat`.
     public static func pose(fromEquirectUV uv: SIMD2<Float>, fovDeg: Float = 90) -> CameraPose {
         let pan = (uv.x - 0.5) * 360
-        let tilt = (0.5 - uv.y) * 180
-        return CameraPose(panDeg: pan, tiltDeg: tilt, rollDeg: 0, fovDeg: fovDeg)
+        let tilt = (uv.y - 0.5) * 180
+        return CameraPose(
+            panDeg: pan,
+            tiltDeg: min(89, max(-89, tilt)),
+            rollDeg: 0,
+            fovDeg: fovDeg
+        )
     }
 
     /// Interpolate a pose at `time` from a sorted (or unsorted) keyframe list.

@@ -207,13 +207,9 @@ public enum UserTimeline {
             return
         }
 
-        let smoothed = lightSmoothUV(samples)
-        var withProj: [CameraKeyframe] = []
-        withProj.reserveCapacity(smoothed.count)
-        for sample in smoothed {
-            let pose = lookAtPose(uv: sample.equirectUV, keyframe: kf)
-            withProj.append(CameraKeyframe(timeSeconds: sample.timeSeconds, pose: pose))
-        }
+        // Heavy UV EMA + critically-damped look-at so Vision jitter does not shake the camera.
+        let smoothed = smoothUV(samples, tauSeconds: 0.55)
+        let withProj = smoothLookAtPath(samples: smoothed, keyframe: kf)
 
         let trackEnd = samples.last!.timeSeconds
         let pathEnd = min(trackEnd, end)
@@ -234,8 +230,50 @@ public enum UserTimeline {
         }
     }
 
-    /// Short UV EMA to kill Vision jitter without lagging the look-at off-center.
-    private static func lightSmoothUV(_ track: [SubjectSample], tauSeconds: Double = 0.08) -> [SubjectSample] {
+    /// Critically damp pan/tilt toward each look-at sample for butter-smooth follow.
+    private static func smoothLookAtPath(
+        samples: [SubjectSample],
+        keyframe kf: UserKeyframe,
+        smoothTime: Float = 0.65
+    ) -> [CameraKeyframe] {
+        guard let first = samples.first else { return [] }
+        var current = lookAtPose(uv: first.equirectUV, keyframe: kf)
+        var velPan: Float = 0
+        var velTilt: Float = 0
+        var out: [CameraKeyframe] = [
+            CameraKeyframe(timeSeconds: first.timeSeconds, pose: current)
+        ]
+        var prevT = first.timeSeconds
+        for sample in samples.dropFirst() {
+            let dt = Float(max(sample.timeSeconds - prevT, 1.0 / 120.0))
+            prevT = sample.timeSeconds
+            let target = lookAtPose(uv: sample.equirectUV, keyframe: kf)
+            let dPan = shortestAngleDelta(from: current.panDeg, to: target.panDeg)
+            criticallyDamp(
+                current: &current.panDeg,
+                velocity: &velPan,
+                targetDelta: dPan,
+                smoothTime: smoothTime,
+                dt: dt
+            )
+            criticallyDamp(
+                current: &current.tiltDeg,
+                velocity: &velTilt,
+                targetDelta: target.tiltDeg - current.tiltDeg,
+                smoothTime: smoothTime,
+                dt: dt
+            )
+            current.tiltDeg = min(89, max(-89, current.tiltDeg))
+            current.fovDeg = kf.pose.fovDeg
+            current.projection = kf.pose.projection
+            current.rollDeg = 0
+            out.append(CameraKeyframe(timeSeconds: sample.timeSeconds, pose: current))
+        }
+        return out
+    }
+
+    /// Strong UV EMA to kill Vision jitter before camera follow.
+    private static func smoothUV(_ track: [SubjectSample], tauSeconds: Double = 0.55) -> [SubjectSample] {
         guard let first = track.first else { return [] }
         var out: [SubjectSample] = [first]
         var u = first.equirectUV
@@ -256,6 +294,23 @@ public enum UserTimeline {
             out.append(SubjectSample(timeSeconds: s.timeSeconds, equirectUV: u, boxSize: box))
         }
         return out
+    }
+
+    private static func criticallyDamp(
+        current: inout Float,
+        velocity: inout Float,
+        targetDelta: Float,
+        smoothTime: Float,
+        dt: Float
+    ) {
+        let target = current + targetDelta
+        let omega = 2 / max(smoothTime, 1e-3)
+        let x = omega * dt
+        let exp = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x)
+        let change = current - target
+        let temp = (velocity + omega * change) * dt
+        velocity = (velocity - omega * temp) * exp
+        current = target + (change + temp) * exp
     }
 
     private static func smoothstep(_ x: Float) -> Float {

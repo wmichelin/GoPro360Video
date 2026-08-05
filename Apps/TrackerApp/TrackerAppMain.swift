@@ -49,6 +49,9 @@ final class TrackerModel: ObservableObject {
     /// Editable seed box in SwiftUI-normalized preview coords (origin top-left).
     @Published var seedBoxUI: CGRect?
     @Published var selectedKeyframeID: UUID?
+    /// When set, the green-box tooltip is editing this keyframe (Hold/Center/Static replace it; trash deletes it).
+    /// Nil means the box is a new draft — trash only cancels the box.
+    @Published var editingKeyframeID: UUID?
     @Published var mediaURL: URL?
     @Published var duration: Double = 0
     @Published var currentTime: Double = 0
@@ -107,6 +110,7 @@ final class TrackerModel: ObservableObject {
         detections = []
         seedBoxUI = nil
         selectedKeyframeID = nil
+        editingKeyframeID = nil
         do {
             let engine = try ReframeEngine()
             reframeEngine = engine
@@ -345,7 +349,7 @@ final class TrackerModel: ObservableObject {
         }
     }
 
-    func refreshFrame(at time: Double) async throws {
+    func refreshFrame(at time: Double, applyKeyframePose: Bool = true) async throws {
         guard let gen = imageGenerator, let engine = reframeEngine else { return }
         // Still sync decode, but scrub/pause only — not a 30fps main-thread loop.
         nonisolated(unsafe) let generator = gen
@@ -361,7 +365,7 @@ final class TrackerModel: ObservableObject {
             }
         }
         equirectTexture = try TextureIO.makeTexture(from: cg, device: engine.device)
-        if !keyframes.isEmpty {
+        if applyKeyframePose, !keyframes.isEmpty {
             pose = KeyframeSynthesis.pose(at: time, in: keyframes)
         }
         try refreshPreview()
@@ -413,8 +417,22 @@ final class TrackerModel: ObservableObject {
             width: 0.16,
             height: 0.24
         )
+        // New draft — trash cancels the box only (does not delete existing keyframes).
+        editingKeyframeID = nil
         seedBoxUI = box
         status = "Hold / Center / Static under the box"
+    }
+
+    /// Clicking an existing green box re-arms edit mode for the selected keyframe.
+    func reselectSeedBox() {
+        if let id = selectedKeyframeID, userKeyframes.contains(where: { $0.id == id }) {
+            editingKeyframeID = id
+            if let kf = userKeyframes.first(where: { $0.id == id }) {
+                status = "Editing \(modeLabel(kf.mode)) — Hold / Center / Static to change"
+            }
+        } else if seedBoxUI != nil {
+            status = "Hold / Center / Static under the box"
+        }
     }
 
     func selectSubject(_ subject: DetectedSubject) {
@@ -423,6 +441,7 @@ final class TrackerModel: ObservableObject {
     }
 
     func setSeed(from subject: DetectedSubject) {
+        editingKeyframeID = nil
         seedBoxUI = visionBoxToUI(subject.normalizedBox)
     }
 
@@ -444,38 +463,57 @@ final class TrackerModel: ObservableObject {
         )
     }
 
-    /// Static from the box tooltip — no Vision track; clears the box.
+    /// Static from the box tooltip — no Vision track; keep the green box visible.
     func addStaticFromBox() {
         pause()
         guard mediaURL != nil else { return }
         let thumb = makeThumbnail(at: currentTime)
-        let isFirst = userKeyframes.isEmpty
-        let kf = UserKeyframe(
-            timeSeconds: currentTime,
-            mode: .static,
-            pose: pose,
-            transitionInSeconds: isFirst ? 0 : 0.5,
-            thumbnail: thumb
-        )
-        userKeyframes.append(kf)
-        selectedKeyframeID = kf.id
-        seedBoxUI = nil
+        let seedVision = seedBoxUI.map { uiBoxToVision($0) }
+        let keepID: UUID
+        if let editID = editingKeyframeID,
+           let idx = userKeyframes.firstIndex(where: { $0.id == editID }) {
+            userKeyframes[idx].mode = .static
+            userKeyframes[idx].pose = pose
+            userKeyframes[idx].trackSamples = []
+            userKeyframes[idx].holdPanDeltaDeg = 0
+            userKeyframes[idx].holdTiltDeltaDeg = 0
+            userKeyframes[idx].seedBoxVision = seedVision
+            userKeyframes[idx].thumbnail = thumb
+            userKeyframes[idx].timeSeconds = currentTime
+            keepID = editID
+        } else {
+            let isFirst = userKeyframes.isEmpty
+            let kf = UserKeyframe(
+                timeSeconds: currentTime,
+                mode: .static,
+                pose: pose,
+                transitionInSeconds: isFirst ? 0 : 0.5,
+                seedBoxVision: seedVision,
+                thumbnail: thumb
+            )
+            userKeyframes.append(kf)
+            keepID = kf.id
+        }
+        selectedKeyframeID = keepID
+        editingKeyframeID = keepID
         detections = []
         recompile()
-        status = String(format: "Static keyframe @ %.2fs", kf.timeSeconds)
+        status = String(format: "Static keyframe @ %.2fs", currentTime)
     }
 
-    /// Trash under the box: clear box; also delete selected keyframe if any.
+    /// Trash under the box: cancel a new draft, or delete the keyframe being edited.
     func deleteBoxOrKeyframe() {
         pause()
-        if let id = selectedKeyframeID {
+        if let id = editingKeyframeID {
             deleteKeyframe(id: id)
+            editingKeyframeID = nil
+            seedBoxUI = nil
+            detections = []
+            return
         }
         seedBoxUI = nil
         detections = []
-        if selectedKeyframeID == nil {
-            status = "Cleared box"
-        }
+        status = "Cancelled"
     }
 
     /// Box to draw while scrubbing/playing after a track (Vision→UI), if subject is in frame.
@@ -545,20 +583,11 @@ final class TrackerModel: ObservableObject {
         CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
     }
 
-    func clearKeyframes() {
-        pause()
-        invalidatePlaybackCache()
-        userKeyframes = []
-        keyframes = []
-        selectedKeyframeID = nil
-        seedBoxUI = nil
-        status = "Cleared keyframes"
-    }
-
     func deleteKeyframe(id: UUID) {
         pause()
         userKeyframes.removeAll { $0.id == id }
         if selectedKeyframeID == id { selectedKeyframeID = nil }
+        if editingKeyframeID == id { editingKeyframeID = nil }
         // First keyframe has no incoming transition.
         if let firstID = sortedUserKeyframes.first?.id,
            let idx = userKeyframes.firstIndex(where: { $0.id == firstID }) {
@@ -571,8 +600,32 @@ final class TrackerModel: ObservableObject {
     func selectKeyframe(_ kf: UserKeyframe) {
         pause()
         selectedKeyframeID = kf.id
+        editingKeyframeID = kf.id
+        // Restore seed framing + box so Hold / Center / Static can re-run on this keyframe.
+        if let vision = kf.seedBoxVision {
+            seedBoxUI = visionBoxToUI(vision)
+        } else {
+            seedBoxUI = CGRect(x: 0.42, y: 0.38, width: 0.16, height: 0.24)
+        }
+        currentTime = kf.timeSeconds
+        // Seed view pose so the green box lines up with the subject again.
         pose = kf.pose
-        scrub(to: kf.timeSeconds)
+        Task {
+            do {
+                try await refreshFrame(at: kf.timeSeconds, applyKeyframePose: false)
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+        status = "Editing \(modeLabel(kf.mode)) — Hold / Center / Static to change"
+    }
+
+    private func modeLabel(_ mode: UserKeyframeMode) -> String {
+        switch mode {
+        case .hold: return "Hold"
+        case .center: return "Center"
+        case .static: return "Static"
+        }
     }
 
     func setTransitionIn(id: UUID, seconds: Double) {
@@ -586,14 +639,14 @@ final class TrackerModel: ObservableObject {
         recompile()
     }
 
-    func recompile() {
+    func recompile(updatePoseFromTimeline: Bool = true) {
         keyframes = UserTimeline.compile(
             keyframes: userKeyframes,
             duration: duration,
             sampleRate: playbackFPS
         )
         invalidatePlaybackCache()
-        if !keyframes.isEmpty {
+        if updatePoseFromTimeline, !keyframes.isEmpty {
             pose = KeyframeSynthesis.pose(at: currentTime, in: keyframes)
             try? refreshPreview()
         }
@@ -650,6 +703,7 @@ final class TrackerModel: ObservableObject {
                     }
                 }
                 let thumb = await MainActor.run { self.makeThumbnail(at: seedTime) }
+                let editID = await MainActor.run { self.editingKeyframeID }
                 await MainActor.run {
                     var holdPan: Float = 0
                     var holdTilt: Float = 0
@@ -662,49 +716,93 @@ final class TrackerModel: ObservableObject {
                         holdPan = self.shortestAngleDelta(from: lookCenter.panDeg, to: viewPose.panDeg)
                         holdTilt = viewPose.tiltDeg - lookCenter.tiltDeg
                     }
-                    let isFirst = self.userKeyframes.isEmpty
-                    let kf = UserKeyframe(
-                        timeSeconds: seedTime,
-                        mode: mode,
-                        pose: viewPose,
-                        transitionInSeconds: isFirst ? 0 : 0.5,
-                        seedBoxVision: seedBox,
-                        trackSamples: track,
-                        holdPanDeltaDeg: holdPan,
-                        holdTiltDeltaDeg: holdTilt,
-                        thumbnail: thumb
-                    )
-                    if append {
-                        self.userKeyframes.append(kf)
-                    } else {
-                        self.userKeyframes = [kf]
-                    }
-                    self.selectedKeyframeID = kf.id
-                    self.seedBoxUI = nil
-                    self.recompile()
+
+                    var lookPose = viewPose
                     if let firstSample = track.first {
-                        var look = KeyframeSynthesis.pose(
+                        lookPose = KeyframeSynthesis.pose(
                             fromEquirectUV: firstSample.equirectUV,
                             fovDeg: viewPose.fovDeg
                         )
-                        look.projection = viewPose.projection
+                        lookPose.projection = viewPose.projection
                         if mode == .hold {
-                            look.panDeg += holdPan
-                            look.tiltDeg = min(89, max(-89, look.tiltDeg + holdTilt))
+                            lookPose.panDeg += holdPan
+                            lookPose.tiltDeg = min(89, max(-89, lookPose.tiltDeg + holdTilt))
                         }
-                        self.pose = look
-                        self.currentTime = seedTime
-                        Task { try? await self.refreshFrame(at: seedTime) }
                     }
+
+                    let transition: Double
+                    let keepID: UUID
+                    if let editID,
+                       let idx = self.userKeyframes.firstIndex(where: { $0.id == editID }) {
+                        transition = self.userKeyframes[idx].transitionInSeconds
+                        keepID = editID
+                        self.userKeyframes[idx].mode = mode
+                        self.userKeyframes[idx].timeSeconds = seedTime
+                        self.userKeyframes[idx].pose = viewPose
+                        self.userKeyframes[idx].seedBoxVision = seedBox
+                        self.userKeyframes[idx].trackSamples = track
+                        self.userKeyframes[idx].holdPanDeltaDeg = holdPan
+                        self.userKeyframes[idx].holdTiltDeltaDeg = holdTilt
+                        self.userKeyframes[idx].thumbnail = thumb
+                    } else {
+                        let isFirst = self.userKeyframes.isEmpty
+                        transition = isFirst ? 0 : 0.5
+                        let kf = UserKeyframe(
+                            timeSeconds: seedTime,
+                            mode: mode,
+                            pose: viewPose,
+                            transitionInSeconds: transition,
+                            seedBoxVision: seedBox,
+                            trackSamples: track,
+                            holdPanDeltaDeg: holdPan,
+                            holdTiltDeltaDeg: holdTilt,
+                            thumbnail: thumb
+                        )
+                        keepID = kf.id
+                        if append {
+                            self.userKeyframes.append(kf)
+                        } else {
+                            self.userKeyframes = [kf]
+                        }
+                    }
+
+                    self.selectedKeyframeID = keepID
+                    self.editingKeyframeID = keepID
+                    // Keep the green box on the subject so mode can be changed (e.g. Center → Static).
+                    let aspect = Float(self.framing.width) / Float(max(self.framing.height, 1))
+                    if let first = track.first,
+                       let pt = SubjectTracker.equirectUVToPerspectivePoint(
+                        first.equirectUV, pose: lookPose, aspect: aspect
+                       ) {
+                        let w = CGFloat(max(first.boxSize.x, 0.08))
+                        let h = CGFloat(max(first.boxSize.y, 0.08))
+                        let vision = CGRect(
+                            x: pt.x - w * 0.5,
+                            y: pt.y - h * 0.5,
+                            width: w,
+                            height: h
+                        )
+                        self.seedBoxUI = self.visionBoxToUI(vision)
+                    }
+                    // Don't snap pose from mid-ease timeline; keep explicit look-at.
+                    self.recompile(updatePoseFromTimeline: false)
+
+                    // Show the mode pose at the seed frame (same time as first sample).
+                    self.currentTime = seedTime
+                    self.pose = lookPose
                     self.isBusy = false
                     let endTime = track.last?.timeSeconds ?? seedTime
                     let lostEarly = endTime < (self.duration - 0.15)
                     let label = mode == .hold ? "Hold" : "Center"
                     self.status = lostEarly
-                        ? String(format: "%@ keyframe @ %.1fs (lost at %.1fs)", label, seedTime, endTime)
-                        : String(format: "%@ keyframe @ %.1fs — %d samples", label, seedTime, track.count)
-                    let gen = self.playbackGeneration
-                    Task { _ = await self.ensurePlaybackCache(generation: gen) }
+                        ? String(format: "%@ keyframe @ %.1fs (lost at %.1fs) — change mode under the box", label, seedTime, endTime)
+                        : String(format: "%@ keyframe @ %.1fs — change mode under the box", label, seedTime)
+
+                    // Refresh after tracking finishes; do not auto-buffer (that raced the
+                    // shared image generator and snapped the viewport mid-rebuild).
+                    Task {
+                        try? await self.refreshFrame(at: seedTime, applyKeyframePose: false)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -867,8 +965,6 @@ struct TrackerRootView: View {
             Button("Open…") { model.open() }
             Button("Detect") { model.detect() }
                 .disabled(model.mediaURL == nil || model.isBusy)
-            Button("Clear keyframes") { model.clearKeyframes() }
-                .disabled(model.userKeyframes.isEmpty || model.isBusy)
             Button("Export Flat…") { model.exportFlat() }
                 .disabled(model.mediaURL == nil || model.isBusy)
             Menu("More") {
@@ -961,6 +1057,12 @@ struct TrackerRootView: View {
                 guard wasClick, !model.isBusy else { return }
                 let p = layout.normalizedPoint(value.location)
                 guard layout.imageFrame.contains(value.location) else { return }
+                // Clicking the existing green box re-selects it for mode changes
+                // (Static → Center, etc.) instead of starting a new draft.
+                if let box = model.seedBoxUI, box.insetBy(dx: -0.02, dy: -0.02).contains(p) {
+                    model.reselectSeedBox()
+                    return
+                }
                 model.clickPreview(normalizedSwiftUI: p)
             }
     }
